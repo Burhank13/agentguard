@@ -1,0 +1,254 @@
+"""AgentGuard command-line interface.
+
+This is an operator tool that talks to the database directly. `delegation issue` is the one
+command that reads a private key: it signs locally and stores only the payload and signature.
+"""
+
+import datetime as dt
+import os
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Annotated, NoReturn
+
+import typer
+from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
+
+from agentguard import __version__
+from agentguard.core.crypto import (
+    CryptoError,
+    generate_keypair,
+    public_key_from_private,
+    validate_public_key,
+)
+from agentguard.db.models import Agent, Delegation, Principal
+from agentguard.db.session import get_session_factory
+from agentguard.delegation.schema import DelegationPayload
+from agentguard.delegation.service import (
+    DelegationError,
+    issue,
+    revoke,
+    sign_delegation,
+    verify_delegation,
+)
+
+app = typer.Typer(
+    help="AgentGuard: a trust layer for AI agents that spend money.", no_args_is_help=True
+)
+keys_app = typer.Typer(help="Create signing keys.", no_args_is_help=True)
+principal_app = typer.Typer(help="Manage principals.", no_args_is_help=True)
+agent_app = typer.Typer(help="Manage agents.", no_args_is_help=True)
+delegation_app = typer.Typer(help="Issue, inspect and revoke delegations.", no_args_is_help=True)
+app.add_typer(keys_app, name="keys")
+app.add_typer(principal_app, name="principal")
+app.add_typer(agent_app, name="agent")
+app.add_typer(delegation_app, name="delegation")
+
+
+@app.callback()
+def main() -> None:
+    """AgentGuard command-line interface."""
+
+
+@app.command()
+def version() -> None:
+    """Print the AgentGuard version."""
+    typer.echo(__version__)
+
+
+@keys_app.command("new")
+def keys_new(
+    path: Annotated[Path, typer.Argument(help="File for the private key; must end in .key")],
+) -> None:
+    """Create a key pair: save the private key to a file and print the public key."""
+    if path.suffix != ".key":
+        _fail("the file name must end in .key so that git ignores it")
+    pair = generate_keypair()
+    try:
+        # O_EXCL: never overwrite an existing key. 0o600: owner-only (ignored on Windows).
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="ascii") as file:
+            file.write(pair.private_key + "\n")
+    except FileExistsError:
+        _fail(f"{path} already exists; refusing to overwrite a key")
+    except OSError as exc:
+        _fail(f"cannot write {path}: {exc.strerror}")
+    typer.echo(f"private key: {path}")
+    typer.echo(f"public key:  {pair.public_key}")
+
+
+@principal_app.command("create")
+def principal_create(
+    name: Annotated[str, typer.Option(help="Name of the person or organisation")],
+    public_key: Annotated[str, typer.Option(help="Public key printed by `keys new`")],
+) -> None:
+    """Register a principal and print its id."""
+    _check_name(name)
+    _check_key(public_key)
+    with _transaction() as session:
+        principal = Principal(name=name, public_key=public_key)
+        session.add(principal)
+        session.flush()
+    typer.echo(f"principal id: {principal.id}")
+
+
+@agent_app.command("create")
+def agent_create(
+    principal_id: Annotated[uuid.UUID, typer.Option(help="Owner of the agent")],
+    name: Annotated[str, typer.Option(help="Name of the agent")],
+    public_key: Annotated[str, typer.Option(help="The agent's public key")],
+) -> None:
+    """Register an agent under a principal and print its id."""
+    _check_name(name)
+    _check_key(public_key)
+    with _transaction() as session:
+        if session.get(Principal, principal_id) is None:
+            _fail(f"no principal with id {principal_id}")
+        agent = Agent(principal_id=principal_id, name=name, public_key=public_key)
+        session.add(agent)
+        session.flush()
+    typer.echo(f"agent id: {agent.id}")
+
+
+@delegation_app.command("issue")
+def delegation_issue(
+    agent_id: Annotated[uuid.UUID, typer.Option(help="Agent receiving the delegation")],
+    key: Annotated[Path, typer.Option(help="The principal's private key file")],
+    cap_minor: Annotated[int, typer.Option(help="Spend cap per period, in cents")],
+    currency: Annotated[str, typer.Option(help="For example USD")],
+    period: Annotated[str, typer.Option(help="day, week or month")],
+    merchant: Annotated[list[str], typer.Option(help="Allowed merchant; repeat for more")],
+    purpose: Annotated[str, typer.Option(help="For example travel")],
+    approval_threshold_minor: Annotated[
+        int, typer.Option(help="Amounts above this need human approval, in cents")
+    ],
+    valid_days: Annotated[int, typer.Option(min=1, max=365, help="Lifetime in days")] = 30,
+    not_before: Annotated[
+        str | None, typer.Option(help="Start time such as 2027-01-31T09:00:00Z; default now")
+    ] = None,
+) -> None:
+    """Sign a delegation with the principal's key and store it."""
+    private_key = _read_private_key(key)
+    start = (
+        _parse_time(not_before) if not_before else dt.datetime.now(dt.UTC).replace(microsecond=0)
+    )
+    with _transaction() as session:
+        agent = session.get(Agent, agent_id)
+        if agent is None:
+            _fail(f"no agent with id {agent_id}")
+        try:
+            payload = DelegationPayload.model_validate(
+                {
+                    "principal_id": agent.principal_id,
+                    "agent_id": agent.id,
+                    "agent_public_key": agent.public_key,
+                    "spend_cap_minor": cap_minor,
+                    "currency": currency,
+                    "period": period,
+                    "merchant_allowlist": merchant,
+                    "purpose": purpose,
+                    "approval_threshold_minor": approval_threshold_minor,
+                    "not_before": start,
+                    "expires_at": start + dt.timedelta(days=valid_days),
+                }
+            )
+        except ValidationError as exc:
+            _fail(_describe(exc))
+        delegation = issue(session, payload, sign_delegation(payload, private_key))
+    typer.echo(f"delegation id: {delegation.id}")
+    typer.echo(f"expires at:    {_format_time(payload.expires_at)}")
+
+
+@delegation_app.command("show")
+def delegation_show(delegation_id: uuid.UUID) -> None:
+    """Print a delegation and whether it is currently valid."""
+    with _transaction() as session:
+        delegation = session.get(Delegation, delegation_id)
+        if delegation is None:
+            _fail(f"no delegation with id {delegation_id}")
+        result = verify_delegation(session, delegation_id)
+    typer.echo(f"status:     {'VALID' if result.ok else result.problem}")
+    if delegation.revoked_at is not None:
+        typer.echo(f"revoked at: {_format_time(delegation.revoked_at)}")
+    typer.echo(f"signature:  {delegation.signature}")
+    typer.echo(f"payload:    {delegation.payload_json}")
+
+
+@delegation_app.command("revoke")
+def delegation_revoke(delegation_id: uuid.UUID) -> None:
+    """Permanently revoke a delegation."""
+    with _transaction() as session:
+        revoke(session, delegation_id)
+    typer.echo(f"revoked: {delegation_id}")
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(code=1)
+
+
+@contextmanager
+def _transaction() -> Iterator[Session]:
+    """A session that commits on success, rolls back on error and reports errors plainly."""
+    try:
+        with get_session_factory()() as session, session.begin():
+            yield session
+    except DelegationError as exc:
+        _fail(str(exc))
+    except IntegrityError:
+        _fail("that public key is already registered")
+    except OperationalError:
+        _fail("cannot reach the database; is `docker compose up -d` running?")
+
+
+def _check_name(name: str) -> None:
+    if not name.strip() or len(name) > 200:
+        _fail("name must be 1 to 200 characters and not blank")
+
+
+def _check_key(public_key: str) -> None:
+    try:
+        validate_public_key(public_key)
+    except CryptoError as exc:
+        _fail(str(exc))
+
+
+def _read_private_key(path: Path) -> str:
+    try:
+        private_key = path.read_text(encoding="ascii").strip()
+        public_key_from_private(private_key)  # fails early if the contents are not a key
+    except OSError as exc:
+        _fail(f"cannot read key file {path}: {exc.strerror}")
+    except ValueError:  # covers CryptoError and non-ASCII contents
+        _fail(f"{path} does not contain a valid private key")
+    return private_key
+
+
+def _parse_time(text: str) -> dt.datetime:
+    try:
+        value = dt.datetime.fromisoformat(text)
+    except ValueError:
+        _fail(f"not an ISO 8601 time: {text}")
+    if value.tzinfo is None:
+        _fail("the time needs a timezone, for example a trailing Z for UTC")
+    return value.astimezone(dt.UTC)
+
+
+def _format_time(value: dt.datetime) -> str:
+    return value.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _describe(error: ValidationError) -> str:
+    """One line per invalid field, without Pydantic's internal detail."""
+    lines = []
+    for item in error.errors():
+        field = ".".join(str(part) for part in item["loc"]) or "delegation"
+        lines.append(f"{field}: {item['msg']}")
+    return "invalid delegation\n  " + "\n  ".join(lines)
+
+
+if __name__ == "__main__":
+    app()

@@ -1,0 +1,83 @@
+"""Shared test fixtures.
+
+Database tests use a separate `<name>_test` database that is dropped and recreated at the
+start of every test run, so they never touch development data. Each test runs inside a
+transaction that is rolled back afterwards, so tests cannot affect each other.
+"""
+
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
+
+from agentguard.config import get_settings
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _test_database_url() -> str:
+    url = make_url(get_settings().database_url)
+    return url.set(database=f"{url.database}_test").render_as_string(hide_password=False)
+
+
+# Point everything (app, Alembic, session helpers) at the test database before any test runs.
+TEST_DATABASE_URL = _test_database_url()
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+get_settings.cache_clear()
+
+
+def alembic_config() -> Config:
+    config = Config(str(ROOT / "alembic.ini"))
+    config.attributes["configure_logger"] = False
+    return config
+
+
+def _recreate_test_database() -> None:
+    test_url = make_url(TEST_DATABASE_URL)
+    admin = create_engine(
+        test_url.set(database="postgres"),
+        isolation_level="AUTOCOMMIT",  # CREATE/DROP DATABASE cannot run inside a transaction
+        connect_args={"connect_timeout": 5},
+    )
+    try:
+        with admin.connect() as conn:
+            name = conn.dialect.identifier_preparer.quote(str(test_url.database))
+            conn.execute(text(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            conn.execute(text(f"CREATE DATABASE {name}"))
+    except OperationalError as exc:
+        pytest.fail(
+            "Cannot reach PostgreSQL at DATABASE_URL. Run `docker compose up -d` first.\n"
+            f"{exc.orig}"
+        )
+    finally:
+        admin.dispose()
+
+
+@pytest.fixture(scope="session")
+def engine() -> Iterator[Engine]:
+    """Engine for a freshly created test database, migrated to the latest revision."""
+    _recreate_test_database()
+    command.upgrade(alembic_config(), "head")
+    eng = create_engine(TEST_DATABASE_URL)
+    yield eng
+    eng.dispose()
+
+
+@pytest.fixture
+def db_session(engine: Engine) -> Iterator[Session]:
+    """A session whose changes are rolled back when the test ends."""
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        session = Session(bind=connection, join_transaction_mode="create_savepoint")
+        try:
+            yield session
+        finally:
+            session.close()
+            transaction.rollback()
