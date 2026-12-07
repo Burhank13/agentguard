@@ -1,5 +1,6 @@
 """The spending policy: every reason code, the boundaries, and the order of checks."""
 
+import datetime as dt
 from dataclasses import replace
 
 import pytest
@@ -10,6 +11,7 @@ from agentguard.core.policy import (
     PaymentRequest,
     Reason,
     evaluate,
+    period_start,
 )
 
 LIMITS = DelegationLimits(
@@ -187,3 +189,53 @@ def test_decisions_are_immutable() -> None:
     decision = evaluate(LIMITS, 0, REQUEST)
     with pytest.raises(AttributeError):
         decision.reason = Reason.OVER_CAP  # type: ignore[misc]
+
+
+# --- spending periods ------------------------------------------------------------------
+
+UTC = dt.UTC
+# Wednesday 2026-12-09, mid-afternoon.
+WEDNESDAY = dt.datetime(2026, 12, 9, 15, 30, 45, 123_456, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("period", "expected"),
+    [
+        ("day", dt.datetime(2026, 12, 9, tzinfo=UTC)),
+        ("week", dt.datetime(2026, 12, 7, tzinfo=UTC)),  # the Monday before
+        ("month", dt.datetime(2026, 12, 1, tzinfo=UTC)),
+    ],
+)
+def test_period_start(period: str, expected: dt.datetime) -> None:
+    assert period_start(period, WEDNESDAY) == expected
+
+
+@pytest.mark.parametrize("period", ["day", "week", "month"])
+def test_period_start_at_the_exact_boundary_is_itself(period: str) -> None:
+    start = period_start(period, WEDNESDAY)
+    assert period_start(period, start) == start
+    # One microsecond earlier belongs to the previous period.
+    assert period_start(period, start - dt.timedelta(microseconds=1)) < start
+
+
+def test_week_starting_on_monday_and_month_across_a_year_end() -> None:
+    new_year = dt.datetime(2027, 1, 1, 0, 0, tzinfo=UTC)  # a Friday
+    assert period_start("week", new_year) == dt.datetime(2026, 12, 28, tzinfo=UTC)
+    assert period_start("month", new_year) == new_year
+
+
+def test_period_start_works_in_utc_whatever_the_input_zone() -> None:
+    # 01:00 on the 10th in UTC+5 is still the 9th in UTC.
+    plus_five = dt.timezone(dt.timedelta(hours=5))
+    moment = dt.datetime(2026, 12, 10, 1, 0, tzinfo=plus_five)
+    assert period_start("day", moment) == dt.datetime(2026, 12, 9, tzinfo=UTC)
+
+
+def test_period_start_needs_an_aware_time() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        period_start("day", dt.datetime(2026, 12, 9))
+
+
+def test_unknown_period_is_refused() -> None:
+    with pytest.raises(ValueError, match="unknown period"):
+        period_start("year", WEDNESDAY)

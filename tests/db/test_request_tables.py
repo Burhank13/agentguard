@@ -234,3 +234,41 @@ def test_app_login_cannot_rewrite_requests(app_session: Session, statement: str)
     with pytest.raises(ProgrammingError) as caught:
         app_session.execute(text(statement))
     assert sqlstate(caught.value) == INSUFFICIENT_PRIVILEGE
+
+
+# --- action requests: the payment reference ----------------------------------------------
+
+
+def finish(session: Session, row: ActionRequest, status: str, payment_ref: str | None) -> None:
+    session.execute(
+        text("UPDATE action_requests SET status = :status, payment_ref = :ref WHERE id = :id"),
+        {"status": status, "ref": payment_ref, "id": row.id},
+    )
+
+
+@pytest.mark.parametrize("status", ["executed", "failed"])
+def test_app_login_records_the_payment_reference(app_session: Session, status: str) -> None:
+    row = add_request(app_session, make_delegation(app_session))
+    finish(app_session, row, status, "mock_abc")
+    app_session.refresh(row)
+    assert row.payment_ref == "mock_abc"
+
+
+@pytest.mark.parametrize("status", ["allowed", "denied", "pending_approval"])
+def test_payment_reference_only_after_a_payment(app_session: Session, status: str) -> None:
+    with pytest.raises(IntegrityError, match="ck_action_requests_payment_ref_after_payment"):
+        add_request(app_session, make_delegation(app_session), status=status, payment_ref="x")
+
+
+@pytest.mark.parametrize("new_ref", ["mock_other", None])
+@pytest.mark.parametrize("session_fixture", ["app_session", "db_session"])
+def test_payment_reference_never_changes_once_set(
+    request: pytest.FixtureRequest, session_fixture: str, new_ref: str | None
+) -> None:
+    session: Session = request.getfixturevalue(session_fixture)
+    row = add_request(session, make_delegation(session))
+    finish(session, row, "executed", "mock_abc")
+    with pytest.raises(IntegrityError) as caught:
+        finish(session, row, "executed", new_ref)
+    assert sqlstate(caught.value) == CHECK_VIOLATION
+    assert "already has payment reference" in str(caught.value)

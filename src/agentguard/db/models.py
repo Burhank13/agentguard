@@ -151,6 +151,10 @@ class ActionRequest(Base):
         CheckConstraint(
             "status IN (" + ", ".join(f"'{s}'" for s in ACTION_STATUSES) + ")", name="status"
         ),
+        CheckConstraint(
+            "payment_ref IS NULL OR status IN ('executed', 'failed')",
+            name="payment_ref_after_payment",
+        ),
         # Spend so far: sum one delegation's payments since the start of its period.
         Index("ix_action_requests_delegation_id_created_at", "delegation_id", "created_at"),
     )
@@ -165,4 +169,6 @@ class ActionRequest(Base):
     purpose: Mapped[str] = mapped_column(String(50))
     status: Mapped[str] = mapped_column(String(20))
     decision_reason: Mapped[str] = mapped_column(String(30))
+    # The payment provider's id for the attempt; set once, when the payment finishes.
+    payment_ref: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[dt.datetime] = _created_at()

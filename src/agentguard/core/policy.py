@@ -5,6 +5,7 @@ this period and whether the agent is frozen, then passes plain values in. Given 
 inputs, `evaluate()` always returns the same decision.
 """
 
+import datetime as dt
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -76,6 +77,24 @@ class Decision:
     @property
     def denied(self) -> bool:
         return not (self.allowed or self.needs_approval)
+
+
+def period_start(period: str, now: dt.datetime) -> dt.datetime:
+    """When the spending period containing `now` began.
+
+    Periods are calendar periods in UTC: a day starts at midnight, a week on Monday, a
+    month on the 1st. Spending before this moment does not count toward the cap.
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    midnight = now.astimezone(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "day":
+        return midnight
+    if period == "week":
+        return midnight - dt.timedelta(days=midnight.weekday())
+    if period == "month":
+        return midnight.replace(day=1)
+    raise ValueError(f"unknown period {period!r}")
 
 
 def evaluate(
