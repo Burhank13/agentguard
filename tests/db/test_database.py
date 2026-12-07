@@ -7,7 +7,7 @@ from tests.conftest import alembic_config
 
 pytestmark = pytest.mark.db
 
-TABLES = {"principals", "agents", "delegations"}
+TABLES = {"principals", "agents", "delegations", "nonces", "action_requests"}
 
 
 def test_postgres_is_version_16(engine: Engine) -> None:

@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -20,11 +21,25 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from agentguard.db.base import Base
 
-__all__ = ["Agent", "Base", "Delegation", "Principal"]
+__all__ = ["ActionRequest", "Agent", "Base", "Delegation", "Nonce", "Principal"]
 
-# base64url without padding: a 32-byte key is 43 characters, a 64-byte signature 86.
+# base64url without padding: a 32-byte key is 43 characters, a 64-byte signature 86,
+# and the longest request nonce we accept (64 bytes) is also 86.
 PUBLIC_KEY_LENGTH = 43
 SIGNATURE_LENGTH = 86
+REQUEST_NONCE_LENGTH = 86
+
+# The life of a payment request. The first three are where a request starts; the database
+# only allows the moves listed in migration 0004 and never changes a final status.
+ACTION_STATUSES = (
+    "allowed",
+    "denied",
+    "pending_approval",
+    "approved",
+    "rejected",
+    "executed",
+    "failed",
+)
 
 
 def _created_at() -> Mapped[dt.datetime]:
@@ -85,6 +100,8 @@ class Delegation(Base):
         CheckConstraint("char_length(currency) = 3", name="currency_length"),
         CheckConstraint("period IN ('day', 'week', 'month')", name="period"),
         CheckConstraint("expires_at > not_before", name="expires_after_start"),
+        # Lets action requests reference (delegation, agent) together; see ActionRequest.
+        UniqueConstraint("id", "agent_id", name="uq_delegations_id_agent_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -103,4 +120,49 @@ class Delegation(Base):
     not_before: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[dt.datetime] = _created_at()
+
+
+class Nonce(Base):
+    """A request nonce the gateway has accepted. The primary key makes each one single-use."""
+
+    __tablename__ = "nonces"
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"), primary_key=True)
+    nonce: Mapped[str] = mapped_column(String(REQUEST_NONCE_LENGTH), primary_key=True)
+    seen_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class ActionRequest(Base):
+    """One payment an agent asked for, and what the gateway decided."""
+
+    __tablename__ = "action_requests"
+    __table_args__ = (
+        # The delegation must be one granted to this same agent.
+        ForeignKeyConstraint(
+            ["delegation_id", "agent_id"],
+            ["delegations.id", "delegations.agent_id"],
+            name="fk_action_requests_delegation_id_agent_id_delegations",
+        ),
+        CheckConstraint("amount_minor > 0", name="amount_positive"),
+        CheckConstraint("char_length(currency) = 3", name="currency_length"),
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in ACTION_STATUSES) + ")", name="status"
+        ),
+        # Spend so far: sum one delegation's payments since the start of its period.
+        Index("ix_action_requests_delegation_id_created_at", "delegation_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"), index=True)
+    # Null when the request named no delegation the agent holds; it is still recorded.
+    delegation_id: Mapped[uuid.UUID | None] = mapped_column()
+    merchant: Mapped[str] = mapped_column(String(253))  # the longest DNS name
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3))
+    purpose: Mapped[str] = mapped_column(String(50))
+    status: Mapped[str] = mapped_column(String(20))
+    decision_reason: Mapped[str] = mapped_column(String(30))
     created_at: Mapped[dt.datetime] = _created_at()
