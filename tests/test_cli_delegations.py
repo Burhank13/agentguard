@@ -16,9 +16,9 @@ runner = CliRunner()
 
 
 @pytest.fixture(autouse=True)
-def rolled_back_database(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Let the CLI commit for real, inside an outer transaction that is rolled back."""
-    with engine.connect() as connection:
+def rolled_back_database(app_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Let the CLI commit for real as the app login, inside a transaction rolled back after."""
+    with app_engine.connect() as connection:
         transaction = connection.begin()
         factory = sessionmaker(
             bind=connection,

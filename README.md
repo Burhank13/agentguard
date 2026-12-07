@@ -13,6 +13,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Docker.
 cp .env.example .env
 docker compose up -d
 uv run alembic upgrade head
+uv run agentguard db create-app-user   # restricted login the app connects as
 uv run pytest
 uv run uvicorn agentguard.gateway.app:app --reload   # GET http://127.0.0.1:8000/health
 uv run agentguard --help

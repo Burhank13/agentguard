@@ -11,7 +11,9 @@ from agentguard.config import get_settings
 
 @lru_cache
 def get_engine() -> Engine:
-    return create_engine(get_settings().database_url, pool_pre_ping=True)
+    """Engine for the app: the restricted login, or the owner if none is configured."""
+    settings = get_settings()
+    return create_engine(settings.app_database_url or settings.database_url, pool_pre_ping=True)
 
 
 @lru_cache

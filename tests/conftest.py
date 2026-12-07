@@ -3,9 +3,13 @@
 Database tests use a separate `<name>_test` database that is dropped and recreated at the
 start of every test run, so they never touch development data. Each test runs inside a
 transaction that is rolled back afterwards, so tests cannot affect each other.
+
+`db_session` connects as the owner; `app_session` connects as the restricted app login,
+so tests of the gateway and CLI run with exactly the privileges they get in production.
 """
 
 import os
+import secrets
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -18,8 +22,10 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from agentguard.config import get_settings
+from agentguard.db.roles import ensure_app_login
 
 ROOT = Path(__file__).resolve().parent.parent
+TEST_APP_USER = "agentguard_app_test"
 
 
 def _test_database_url() -> str:
@@ -30,6 +36,7 @@ def _test_database_url() -> str:
 # Point everything (app, Alembic, session helpers) at the test database before any test runs.
 TEST_DATABASE_URL = _test_database_url()
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+os.environ["APP_DATABASE_URL"] = ""  # ignore any dev app login in .env
 get_settings.cache_clear()
 
 
@@ -70,9 +77,19 @@ def engine() -> Iterator[Engine]:
     eng.dispose()
 
 
-@pytest.fixture
-def db_session(engine: Engine) -> Iterator[Session]:
-    """A session whose changes are rolled back when the test ends."""
+@pytest.fixture(scope="session")
+def app_engine(engine: Engine) -> Iterator[Engine]:
+    """Engine that connects as the restricted app login, like the gateway and CLI do."""
+    password = secrets.token_urlsafe(24)  # new each run; never stored
+    with engine.begin() as connection:
+        ensure_app_login(connection, TEST_APP_USER, password)
+    url = make_url(TEST_DATABASE_URL).set(username=TEST_APP_USER, password=password)
+    eng = create_engine(url)
+    yield eng
+    eng.dispose()
+
+
+def _rolled_back_session(engine: Engine) -> Iterator[Session]:
     with engine.connect() as connection:
         transaction = connection.begin()
         session = Session(bind=connection, join_transaction_mode="create_savepoint")
@@ -81,3 +98,15 @@ def db_session(engine: Engine) -> Iterator[Session]:
         finally:
             session.close()
             transaction.rollback()
+
+
+@pytest.fixture
+def db_session(engine: Engine) -> Iterator[Session]:
+    """An owner session whose changes are rolled back when the test ends."""
+    yield from _rolled_back_session(engine)
+
+
+@pytest.fixture
+def app_session(app_engine: Engine) -> Iterator[Session]:
+    """An app-login session whose changes are rolled back when the test ends."""
+    yield from _rolled_back_session(app_engine)

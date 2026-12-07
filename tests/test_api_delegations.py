@@ -24,9 +24,9 @@ OPERATOR = {"Authorization": f"Bearer {TOKEN}"}
 
 
 @pytest.fixture
-def client(db_session: Session) -> Iterator[TestClient]:
-    """A client whose requests use the rolled-back test session and a known operator token."""
-    app.dependency_overrides[get_session] = lambda: db_session
+def client(app_session: Session) -> Iterator[TestClient]:
+    """A client that uses the restricted app login (rolled back) and a known operator token."""
+    app.dependency_overrides[get_session] = lambda: app_session
     app.dependency_overrides[get_settings] = lambda: Settings(operator_token=SecretStr(TOKEN))
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -73,8 +73,8 @@ class World:
 
 
 @pytest.fixture
-def world(db_session: Session) -> World:
-    return World(db_session)
+def world(app_session: Session) -> World:
+    return World(app_session)
 
 
 def issued(client: TestClient, world: World) -> str:

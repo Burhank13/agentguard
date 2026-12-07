@@ -1,7 +1,8 @@
 """AgentGuard command-line interface.
 
-This is an operator tool that talks to the database directly. `delegation issue` is the one
-command that reads a private key: it signs locally and stores only the payload and signature.
+This is an operator tool that talks to the database directly, as the restricted app login
+(only `db create-app-user` uses the owner). `delegation issue` is the one command that
+reads a private key: it signs locally and stores only the payload and signature.
 """
 
 import datetime as dt
@@ -14,10 +15,13 @@ from typing import Annotated, NoReturn
 
 import typer
 from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from agentguard import __version__
+from agentguard.config import get_settings
 from agentguard.core.crypto import (
     CryptoError,
     generate_keypair,
@@ -25,6 +29,7 @@ from agentguard.core.crypto import (
     validate_public_key,
 )
 from agentguard.db.models import Agent, Delegation, Principal
+from agentguard.db.roles import APP_ROLE, RoleError, ensure_app_login
 from agentguard.db.session import get_session_factory
 from agentguard.delegation.schema import DelegationPayload
 from agentguard.delegation.service import (
@@ -46,6 +51,8 @@ app.add_typer(keys_app, name="keys")
 app.add_typer(principal_app, name="principal")
 app.add_typer(agent_app, name="agent")
 app.add_typer(delegation_app, name="delegation")
+db_app = typer.Typer(help="Database administration (runs as the owner).", no_args_is_help=True)
+app.add_typer(db_app, name="db")
 
 
 @app.callback()
@@ -183,6 +190,28 @@ def delegation_revoke(delegation_id: uuid.UUID) -> None:
     with _transaction() as session:
         revoke(session, delegation_id)
     typer.echo(f"revoked: {delegation_id}")
+
+
+@db_app.command("create-app-user")
+def db_create_app_user() -> None:
+    """Create the restricted login from APP_DATABASE_URL, or reset its password."""
+    settings = get_settings()
+    if not settings.app_database_url:
+        _fail("set APP_DATABASE_URL in .env first")
+    app_url = make_url(settings.app_database_url)
+    if not app_url.username or not app_url.password:
+        _fail("APP_DATABASE_URL must include a username and password")
+    owner = create_engine(settings.database_url)
+    try:
+        with owner.begin() as connection:
+            ensure_app_login(connection, app_url.username, app_url.password)
+    except RoleError as exc:
+        _fail(str(exc))
+    except OperationalError:
+        _fail("cannot reach the database; is `docker compose up -d` running?")
+    finally:
+        owner.dispose()
+    typer.echo(f"app login ready: {app_url.username} (member of {APP_ROLE})")
 
 
 def _fail(message: str) -> NoReturn:
