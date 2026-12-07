@@ -1,11 +1,15 @@
 """AgentGuard command-line interface.
 
-This is an operator tool that talks to the database directly, as the restricted app login
-(only `db create-app-user` uses the owner). `delegation issue` is the one command that
-reads a private key: it signs locally and stores only the payload and signature.
+Most commands are operator tools that talk to the database directly, as the restricted app
+login (only `db create-app-user` uses the owner). `delegation issue` reads the principal's
+private key: it signs locally and stores only the payload and signature.
+
+`agent pay` is different: it acts as the agent, signing a request with the agent's key and
+sending it to the gateway over HTTP. It never touches the database or any payment key.
 """
 
 import datetime as dt
+import json
 import os
 import uuid
 from collections.abc import Iterator
@@ -21,6 +25,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from agentguard import __version__
+from agentguard.agent_client import GatewayClient, GatewayUnreachable
 from agentguard.config import get_settings
 from agentguard.core.crypto import (
     CryptoError,
@@ -118,6 +123,50 @@ def agent_create(
         session.add(agent)
         session.flush()
     typer.echo(f"agent id: {agent.id}")
+
+
+@agent_app.command("pay")
+def agent_pay(
+    agent_id: Annotated[uuid.UUID, typer.Option(help="The agent making the request")],
+    key: Annotated[Path, typer.Option(help="The agent's private key file")],
+    delegation_id: Annotated[uuid.UUID, typer.Option(help="Delegation to pay under")],
+    merchant: Annotated[str, typer.Option(help="For example trains.example")],
+    amount_minor: Annotated[int, typer.Option(help="Amount in cents")],
+    currency: Annotated[str, typer.Option(help="For example USD")],
+    purpose: Annotated[str, typer.Option(help="For example travel")],
+    gateway: Annotated[str, typer.Option(help="Gateway address")] = "http://127.0.0.1:8000",
+) -> None:
+    """Ask the gateway to pay, as the agent. Exit code 0 if paid, 2 if not, 1 on error."""
+    private_key = _read_private_key(key)
+    try:
+        client = GatewayClient(gateway, agent_id, private_key)
+        reply = client.pay(
+            delegation_id=delegation_id,
+            merchant=merchant,
+            amount_minor=amount_minor,
+            currency=currency,
+            purpose=purpose,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    except GatewayUnreachable as exc:
+        _fail(f"cannot reach the gateway at {gateway}: {exc}")
+
+    if reply.status_code != 200:
+        detail = reply.body.get("detail", reply.body)
+        text = detail if isinstance(detail, str) else json.dumps(detail, sort_keys=True)
+        _fail(f"gateway refused the request (HTTP {reply.status_code}): {text}")
+
+    decision = reply.body
+    typer.echo(f"request id: {decision['id']}")
+    typer.echo(f"status:     {decision['status']}")
+    typer.echo(f"reason:     {decision['reason']}")
+    if decision["detail"]:
+        typer.echo(f"detail:     {decision['detail']}")
+    if decision["payment_reference"]:
+        typer.echo(f"reference:  {decision['payment_reference']}")
+    if decision["status"] != "executed":
+        raise typer.Exit(code=2)
 
 
 @delegation_app.command("issue")
