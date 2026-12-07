@@ -46,6 +46,7 @@ class Problem(StrEnum):
     MALFORMED = "MALFORMED"
     BAD_SIGNATURE = "BAD_SIGNATURE"
     STALE_TIMESTAMP = "STALE_TIMESTAMP"
+    REPLAY = "REPLAY"  # raised by the gateway, which owns the record of used nonces
 
 
 class RequestSignatureError(Exception):
