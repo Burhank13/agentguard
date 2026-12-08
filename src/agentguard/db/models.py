@@ -19,9 +19,18 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from agentguard.core.hashchain import AuditEntry
 from agentguard.db.base import Base
 
-__all__ = ["ActionRequest", "Agent", "Base", "Delegation", "Nonce", "Principal"]
+__all__ = [
+    "ActionRequest",
+    "Agent",
+    "AuditLogEntry",
+    "Base",
+    "Delegation",
+    "Nonce",
+    "Principal",
+]
 
 # base64url without padding: a 32-byte key is 43 characters, a 64-byte signature 86,
 # and the longest request nonce we accept (64 bytes) is also 86.
@@ -172,3 +181,56 @@ class ActionRequest(Base):
     # The payment provider's id for the attempt; set once, when the payment finishes.
     payment_ref: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[dt.datetime] = _created_at()
+
+
+_HEX64 = "'^[0-9a-f]{64}$'"
+
+
+class AuditLogEntry(Base):
+    """One link of the hash-chained audit log. Rows are only ever added (migration 0006)."""
+
+    __tablename__ = "audit_log"
+    __table_args__ = (
+        CheckConstraint("seq > 0", name="seq_positive"),
+        CheckConstraint("event_type ~ '^[a-z][a-z0-9_.]{0,63}$'", name="event_type"),
+        CheckConstraint("actor ~ '^[!-{}~]{1,200}$'", name="actor"),
+        CheckConstraint(f"payload_hash ~ {_HEX64}", name="payload_hash"),
+        CheckConstraint(f"prev_hash ~ {_HEX64}", name="prev_hash"),
+        CheckConstraint(f"entry_hash ~ {_HEX64}", name="entry_hash"),
+    )
+
+    # Assigned by the audit writer, never by a sequence (see migration 0006).
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    # Set by the writer, not the database: it is part of the hash, so it must be known first.
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    event_type: Mapped[str] = mapped_column(String(64))
+    actor: Mapped[str] = mapped_column(String(200))
+    payload_json: Mapped[str] = mapped_column(Text)  # canonical JSON text, never JSONB
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    entry_hash: Mapped[str] = mapped_column(String(64))
+
+    @classmethod
+    def from_entry(cls, entry: AuditEntry) -> "AuditLogEntry":
+        return cls(
+            seq=entry.seq,
+            created_at=entry.created_at,
+            event_type=entry.event_type,
+            actor=entry.actor,
+            payload_json=entry.payload_json,
+            payload_hash=entry.payload_hash,
+            prev_hash=entry.prev_hash,
+            entry_hash=entry.entry_hash,
+        )
+
+    def to_entry(self) -> AuditEntry:
+        return AuditEntry(
+            seq=self.seq,
+            created_at=self.created_at,
+            event_type=self.event_type,
+            actor=self.actor,
+            payload_json=self.payload_json,
+            payload_hash=self.payload_hash,
+            prev_hash=self.prev_hash,
+            entry_hash=self.entry_hash,
+        )
