@@ -214,6 +214,18 @@ _COPIED_FIELDS = (
 )
 
 
+def columns_match_payload(delegation: Delegation) -> bool:
+    """True if the row's queryable columns equal its stored signed payload (which must parse).
+
+    Does not check the signature; `verify_delegation()` does the full check.
+    """
+    try:
+        payload = DelegationPayload.model_validate_json(delegation.payload_json)
+    except ValidationError:
+        return False
+    return _columns_from(payload) == _columns_of(delegation)
+
+
 def _columns_from(payload: DelegationPayload) -> dict[str, Any]:
     """The column values a delegation row must have for this payload."""
     return {name: getattr(payload, name) for name in _COPIED_FIELDS}
