@@ -17,14 +17,22 @@ from typing import Any
 
 import pytest
 import uvicorn
-from sqlalchemy import Engine, delete
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 from typer.testing import CliRunner, Result
 
 from agentguard import cli
 from agentguard.agent_client import GatewayClient, GatewayReply
 from agentguard.core.crypto import KeyPair, generate_keypair
-from agentguard.db.models import ActionRequest, Agent, Delegation, Nonce, Principal
+from agentguard.core.hashchain import verify_chain
+from agentguard.db.models import (
+    ActionRequest,
+    Agent,
+    AuditLogEntry,
+    Delegation,
+    Nonce,
+    Principal,
+)
 from agentguard.db.session import get_session
 from agentguard.delegation.schema import DelegationPayload
 from agentguard.delegation.service import issue, sign_delegation
@@ -32,6 +40,7 @@ from agentguard.gateway import actions
 from agentguard.gateway.actions import get_payment_adapter
 from agentguard.gateway.app import app
 from agentguard.payments.mock import MockPaymentAdapter
+from tests.conftest import audit_events, wipe_audit_log
 
 pytestmark = pytest.mark.db
 
@@ -127,6 +136,8 @@ def make_world(engine: Engine) -> Iterator[Callable[..., LiveWorld]]:
             session.execute(delete(Delegation).where(Delegation.agent_id == agent_id))
             session.execute(delete(Agent).where(Agent.id == agent_id))
             session.execute(delete(Principal).where(Principal.id == world.agent.principal_id))
+    # The gateway logged these worlds' events; rolled-back tests expect an empty log.
+    wipe_audit_log(engine)
 
 
 # --- two requests at once ----------------------------------------------------------------
@@ -179,6 +190,7 @@ def test_parallel_requests_cannot_both_slip_under_the_cap(
     gateway_url: str,
     adapter: MockPaymentAdapter,
     make_world: Callable[..., LiveWorld],
+    engine: Engine,
     amounts: list[int],
     executed: int,
 ) -> None:
@@ -191,6 +203,14 @@ def test_parallel_requests_cannot_both_slip_under_the_cap(
     assert statuses == [("denied", "OVER_CAP")] * over + [("executed", "OK")] * executed
     assert len(adapter.payments) == executed
     assert sum(payment.amount_minor for payment in adapter.payments) <= 10_000
+
+    # Every parallel request was logged, in one unbroken chain.
+    with Session(engine) as session:
+        logged = audit_events(session, prefix="action.")
+        rows = session.scalars(select(AuditLogEntry).order_by(AuditLogEntry.seq))
+        assert verify_chain(row.to_entry() for row in rows).ok
+    assert [event for event, _, _ in logged].count("action.decided") == len(amounts)
+    assert [event for event, _, _ in logged].count("action.executed") == executed
 
 
 @pytest.mark.usefixtures("slow_decisions")

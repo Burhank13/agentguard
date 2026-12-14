@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from agentguard import __version__
 from agentguard.agent_client import GatewayClient, GatewayUnreachable
+from agentguard.audit import events
 from agentguard.config import get_settings
 from agentguard.core.crypto import (
     CryptoError,
@@ -104,6 +105,7 @@ def principal_create(
         principal = Principal(name=name, public_key=public_key)
         session.add(principal)
         session.flush()
+        events.principal_registered(session, principal, actor=events.CLI)
     typer.echo(f"principal id: {principal.id}")
 
 
@@ -122,6 +124,7 @@ def agent_create(
         agent = Agent(principal_id=principal_id, name=name, public_key=public_key)
         session.add(agent)
         session.flush()
+        events.agent_registered(session, agent, actor=events.CLI)
     typer.echo(f"agent id: {agent.id}")
 
 
@@ -237,7 +240,7 @@ def delegation_show(delegation_id: uuid.UUID) -> None:
 def delegation_revoke(delegation_id: uuid.UUID) -> None:
     """Permanently revoke a delegation."""
     with _transaction() as session:
-        revoke(session, delegation_id)
+        revoke(session, delegation_id, actor=events.CLI)
     typer.echo(f"revoked: {delegation_id}")
 
 

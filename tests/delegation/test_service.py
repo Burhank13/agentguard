@@ -223,7 +223,7 @@ def test_time_window(world: World, now: dt.datetime, expected: Problem | None) -
 
 def test_revoked_fails(world: World) -> None:
     row = world.issue()
-    revoke(world.session, row.id, now=DURING)
+    revoke(world.session, row.id, actor="cli", now=DURING)
     assert verify_delegation(world.session, row.id, now=DURING).problem == Problem.REVOKED
 
 
@@ -270,20 +270,20 @@ def test_failed_result_carries_no_payload(world: World) -> None:
 
 def test_revoke_records_time_and_keeps_row(world: World) -> None:
     row = world.issue()
-    revoked = revoke(world.session, row.id, now=DURING)
+    revoked = revoke(world.session, row.id, actor="cli", now=DURING)
     assert revoked.revoked_at == DURING
     assert world.session.get(Delegation, row.id) is not None
 
 
 def test_revoke_twice_is_an_error(world: World) -> None:
     row = world.issue()
-    revoke(world.session, row.id, now=DURING)
+    revoke(world.session, row.id, actor="cli", now=DURING)
     with pytest.raises(DelegationError) as excinfo:
-        revoke(world.session, row.id, now=DURING)
+        revoke(world.session, row.id, actor="cli", now=DURING)
     assert problem_of(excinfo) == Problem.REVOKED
 
 
 def test_revoke_unknown_delegation(world: World) -> None:
     with pytest.raises(DelegationError) as excinfo:
-        revoke(world.session, uuid.uuid4())
+        revoke(world.session, uuid.uuid4(), actor="cli")
     assert problem_of(excinfo) == Problem.NOT_FOUND

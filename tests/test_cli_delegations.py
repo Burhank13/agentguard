@@ -11,13 +11,19 @@ from typer.testing import CliRunner, Result
 
 from agentguard import cli
 from agentguard.core.crypto import public_key_from_private
+from tests.conftest import audit_events
 
 runner = CliRunner()
 
 
 @pytest.fixture(autouse=True)
-def rolled_back_database(app_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Let the CLI commit for real as the app login, inside a transaction rolled back after."""
+def rolled_back_database(
+    app_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[sessionmaker[Session]]:
+    """Let the CLI commit for real as the app login, inside a transaction rolled back after.
+
+    Yields the CLI's session factory, so a test can read what the CLI wrote.
+    """
     with app_engine.connect() as connection:
         transaction = connection.begin()
         factory = sessionmaker(
@@ -27,7 +33,7 @@ def rolled_back_database(app_engine: Engine, monkeypatch: pytest.MonkeyPatch) ->
             join_transaction_mode="create_savepoint",
         )
         monkeypatch.setattr(cli, "get_session_factory", lambda: factory)
-        yield
+        yield factory
         transaction.rollback()
 
 
@@ -247,3 +253,51 @@ def test_unknown_delegation(command: str) -> None:
 
 def test_invalid_id_is_a_usage_error() -> None:
     assert run("delegation", "show", "not-a-uuid").exit_code == 2
+
+
+# --- audit log -------------------------------------------------------------------------
+
+
+def test_registrations_and_permission_changes_are_logged(
+    tmp_path: Path, rolled_back_database: sessionmaker[Session]
+) -> None:
+    principal_public = new_key(tmp_path / "principal.key")
+    agent_public = new_key(tmp_path / "agent.key")
+    principal_id = new_principal(principal_public)
+    agent_id = new_agent(principal_id, agent_public)
+    delegation_id = value_of(ok(*issue_args(tmp_path / "principal.key", agent_id)), "delegation id")
+    ok("delegation", "revoke", delegation_id)
+
+    with rolled_back_database() as session:
+        logged = audit_events(session)
+    assert [(event, actor) for event, actor, _ in logged] == [
+        ("principal.registered", "cli"),
+        ("agent.registered", "cli"),
+        ("delegation.issued", f"principal:{principal_id}"),
+        ("delegation.revoked", "cli"),
+    ]
+    assert logged[0][2] == {"principal_id": principal_id, "public_key": principal_public}
+    assert logged[1][2] == {
+        "agent_id": agent_id,
+        "principal_id": principal_id,
+        "name": "booker",
+        "public_key": agent_public,
+    }
+    assert logged[3][2]["delegation_id"] == delegation_id
+    # The principal's name is personal data and stays out of the permanent log.
+    assert all("Asha" not in str(payload) for _, _, payload in logged)
+
+
+def test_failed_commands_log_nothing(
+    tmp_path: Path, rolled_back_database: sessionmaker[Session]
+) -> None:
+    key = new_key(tmp_path / "a.key")
+    assert (
+        run(
+            "agent", "create", f"--principal-id={uuid.uuid4()}", "--name=x", f"--public-key={key}"
+        ).exit_code
+        == 1
+    )
+    assert run("delegation", "revoke", str(uuid.uuid4())).exit_code == 1
+    with rolled_back_database() as session:
+        assert audit_events(session) == []

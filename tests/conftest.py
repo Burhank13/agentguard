@@ -8,20 +8,23 @@ transaction that is rolled back afterwards, so tests cannot affect each other.
 so tests of the gateway and CLI run with exactly the privileges they get in production.
 """
 
+import json
 import os
 import secrets
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from agentguard.config import get_settings
+from agentguard.db.models import AuditLogEntry
 from agentguard.db.roles import ensure_app_login
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,3 +126,13 @@ def wipe_audit_log(engine: Engine) -> None:
         connection.execute(text("ALTER TABLE audit_log DISABLE TRIGGER audit_log_refuse_change"))
         connection.execute(text("DELETE FROM audit_log"))
         connection.execute(text("ALTER TABLE audit_log ENABLE TRIGGER audit_log_refuse_change"))
+
+
+def audit_events(session: Session, prefix: str = "") -> list[tuple[str, str, dict[str, Any]]]:
+    """(event_type, actor, payload) for each audit entry, oldest first, read from the database."""
+    rows = session.scalars(
+        select(AuditLogEntry)
+        .where(AuditLogEntry.event_type.startswith(prefix))
+        .order_by(AuditLogEntry.seq)
+    )
+    return [(row.event_type, row.actor, json.loads(row.payload_json)) for row in rows]

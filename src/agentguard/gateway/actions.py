@@ -2,7 +2,8 @@
 
 The agent only asks. The gateway checks the delegation, adds up what has been spent this
 period, applies the policy, and only then calls the payment adapter, which holds the keys.
-Every request that gets this far is recorded, whatever the decision.
+Every request that gets this far is recorded, whatever the decision, both as a row in
+`action_requests` and as audit events: the decision, then the payment outcome.
 """
 
 import datetime as dt
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints,
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from agentguard.audit import events
 from agentguard.core.policy import (
     Decision,
     DelegationLimits,
@@ -155,6 +157,8 @@ def _decide_and_record(
     )
     session.add(action)
     session.flush()
+    # Last, after the delegation row lock: the audit lock is always taken last.
+    events.action_decided(session, action)
     return action, decision
 
 
@@ -193,6 +197,8 @@ def _execute(session: Session, adapter: PaymentAdapter, action: ActionRequest) -
         # The outcome is unknown: the money may or may not have moved. Leave the request
         # `allowed`, so it keeps counting toward the cap, to be settled later by asking the
         # provider about this ref. Never retry here with a new ref: that could pay twice.
+        events.action_outcome_unknown(session, action)
+        session.commit()
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
             {"id": str(action.id), "status": action.status, "detail": "payment outcome unknown"},
@@ -200,5 +206,7 @@ def _execute(session: Session, adapter: PaymentAdapter, action: ActionRequest) -
 
     action.status = "executed" if result.succeeded else "failed"
     action.payment_ref = result.reference
+    session.flush()
+    events.action_paid(session, action)
     session.commit()
     return result.detail

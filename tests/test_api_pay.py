@@ -13,8 +13,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from agentguard.core.crypto import generate_keypair
+from agentguard.core.hashchain import verify_chain
 from agentguard.core.request_signing import sign_request
-from agentguard.db.models import ActionRequest, Agent, Delegation, Principal
+from agentguard.db.models import ActionRequest, Agent, AuditLogEntry, Delegation, Principal
 from agentguard.db.session import get_session
 from agentguard.delegation.schema import DelegationPayload
 from agentguard.delegation.service import issue, revoke, sign_delegation
@@ -23,6 +24,7 @@ from agentguard.gateway.agent_auth import utc_now
 from agentguard.gateway.app import app
 from agentguard.payments.base import PaymentResult
 from agentguard.payments.mock import MockPaymentAdapter
+from tests.conftest import audit_events
 
 pytestmark = pytest.mark.db
 
@@ -276,7 +278,7 @@ def test_another_agents_delegation_counts_as_not_found(
 def test_revoked_delegation_is_denied(
     client: TestClient, world: World, clock: Clock, app_session: Session
 ) -> None:
-    revoke(app_session, world.delegation.id, now=NOW)
+    revoke(app_session, world.delegation.id, actor="cli", now=NOW)
     response = pay(client, world, clock)
     result = decided(response)
     assert (result["reason"], result["detail"]) == ("DELEGATION_INVALID", "REVOKED")
@@ -476,3 +478,142 @@ def test_replayed_payment_is_refused_and_pays_once(
     assert replay.status_code == 401
     assert replay.json()["detail"]["problem"] == "REPLAY"
     assert len(adapter.payments) == 1
+
+
+# --- audit log ---------------------------------------------------------------------------
+
+
+def action_events(session: Session) -> list[tuple[str, str, dict[str, Any]]]:
+    return audit_events(session, prefix="action.")
+
+
+def test_executed_payment_logs_decision_then_outcome(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    result = decided(pay(client, world, clock))
+    agent = f"agent:{world.agent.id}"
+    assert action_events(app_session) == [
+        (
+            "action.decided",
+            agent,
+            {
+                "action_id": result["id"],
+                "agent_id": str(world.agent.id),
+                "delegation_id": str(world.delegation.id),
+                "merchant": "trains.example",
+                "amount_minor": 2_000,
+                "currency": "USD",
+                "purpose": "travel",
+                "status": "allowed",
+                "reason": "OK",
+            },
+        ),
+        (
+            "action.executed",
+            "gateway",
+            {"action_id": result["id"], "payment_ref": result["payment_reference"]},
+        ),
+    ]
+    app_session.expire_all()
+    rows = app_session.scalars(select(AuditLogEntry).order_by(AuditLogEntry.seq))
+    assert verify_chain(row.to_entry() for row in rows).ok
+
+
+@pytest.mark.parametrize(
+    ("fields", "status", "reason"),
+    [
+        ({"amount_minor": 10_001}, "denied", "OVER_CAP"),
+        ({"merchant": "evil.example"}, "denied", "MERCHANT_NOT_ALLOWED"),
+        ({"amount_minor": 5_001}, "pending_approval", "NEEDS_APPROVAL"),
+    ],
+)
+def test_unpaid_decision_is_logged_alone(
+    client: TestClient,
+    world: World,
+    clock: Clock,
+    app_session: Session,
+    fields: dict[str, Any],
+    status: str,
+    reason: str,
+) -> None:
+    pay(client, world, clock, **fields)
+    [(event, _, payload)] = action_events(app_session)
+    assert event == "action.decided"
+    assert (payload["status"], payload["reason"]) == (status, reason)
+
+
+def test_unknown_delegation_is_logged_without_one(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    pay(client, world, clock, delegation_id=str(uuid.uuid4()))
+    [(_, _, payload)] = action_events(app_session)
+    assert payload["delegation_id"] is None
+    assert payload["reason"] == "DELEGATION_INVALID"
+
+
+def test_declined_payment_logs_failure(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    result = decided(pay(client, world, clock, merchant="declines.example"))
+    assert [event for event, _, _ in action_events(app_session)] == [
+        "action.decided",
+        "action.failed",
+    ]
+    assert action_events(app_session)[1][2]["payment_ref"] == result["payment_reference"]
+
+
+def test_unknown_outcome_is_logged(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    app.dependency_overrides[get_payment_adapter] = BrokenAdapter
+    response = pay(client, world, clock)
+    assert response.status_code == 502
+    events = action_events(app_session)
+    assert [event for event, _, _ in events] == ["action.decided", "action.outcome_unknown"]
+    assert events[1] == (
+        "action.outcome_unknown",
+        "gateway",
+        {"action_id": response.json()["detail"]["id"]},
+    )
+
+
+def test_refused_requests_are_not_logged(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    """Anyone can send unsigned or forged requests: logging them would let anyone fill the log.
+
+    A malformed body from the real agent is refused before any decision, so it is not
+    logged either (as it is not recorded in action_requests).
+    """
+    before = audit_events(app_session)
+    assert client.post("/actions/pay", json={}).status_code == 401  # unsigned
+    content = b'{"merchant":"trains.example"}'
+    forged = sign_request(
+        world.agent.id, generate_keypair().private_key, "POST", "/actions/pay", content, now=NOW
+    )
+    assert client.post("/actions/pay", content=content, headers=forged).status_code == 401
+    assert pay(client, world, clock, raw=b"not json").status_code == 422
+    assert audit_events(app_session) == before
+
+
+def test_replay_is_not_logged_twice(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    content = json.dumps(
+        {
+            "delegation_id": str(world.delegation.id),
+            "merchant": "trains.example",
+            "amount_minor": 2_000,
+            "currency": "USD",
+            "purpose": "travel",
+        }
+    ).encode()
+    headers = sign_request(
+        world.agent.id, world.agent_keys.private_key, "POST", "/actions/pay", content, now=NOW
+    )
+    client.post("/actions/pay", content=content, headers=headers)
+    client.post("/actions/pay", content=content, headers=headers)
+    assert [event for event, _, _ in action_events(app_session)] == [
+        "action.decided",
+        "action.executed",
+    ]

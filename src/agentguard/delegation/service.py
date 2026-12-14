@@ -3,6 +3,9 @@
 The principal's private key never reaches this module: the principal signs with
 `sign_delegation()` on their own machine, and `issue()` receives only the payload and
 signature. Functions here flush but never commit; the caller owns the transaction.
+
+Issuing and revoking each append an audit event in that same transaction, so a permission
+change and its record are committed together or not at all.
 """
 
 import datetime as dt
@@ -15,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from agentguard.audit import events
 from agentguard.core.canonical import canonical_json
 from agentguard.core.crypto import sign, verify
 from agentguard.db.models import Agent, Delegation, Principal
@@ -100,6 +104,7 @@ def issue(
     )
     session.add(delegation)
     session.flush()
+    events.delegation_issued(session, delegation)
     return delegation
 
 
@@ -149,9 +154,13 @@ def verify_delegation(
 
 
 def revoke(
-    session: Session, delegation_id: uuid.UUID, *, now: dt.datetime | None = None
+    session: Session, delegation_id: uuid.UUID, *, actor: str, now: dt.datetime | None = None
 ) -> Delegation:
-    """Mark a delegation as revoked. The row is kept; revocation is permanent."""
+    """Mark a delegation as revoked. The row is kept; revocation is permanent.
+
+    `actor` is who asked for it (see `agentguard.audit.events`); the caller has checked
+    their right to, e.g. the principal's revocation signature or the operator token.
+    """
     delegation = session.scalar(
         select(Delegation).where(Delegation.id == delegation_id).with_for_update()
     )
@@ -161,6 +170,8 @@ def revoke(
         raise DelegationError(Problem.REVOKED, "delegation is already revoked")
     delegation.revoked_at = now or _utcnow()
     session.flush()
+    # After the row lock above: the audit lock is always taken last (see audit.writer).
+    events.delegation_revoked(session, delegation, actor=actor)
     return delegation
 
 
@@ -174,7 +185,9 @@ def sign_revocation(delegation_id: uuid.UUID, principal_private_key: str) -> str
     return sign(principal_private_key, revocation_bytes(delegation_id))
 
 
-def check_revocation_signature(session: Session, delegation_id: uuid.UUID, signature: str) -> None:
+def check_revocation_signature(
+    session: Session, delegation_id: uuid.UUID, signature: str
+) -> Delegation:
     """Raise unless `signature` is the delegating principal's signature of this revocation."""
     delegation = session.get(Delegation, delegation_id)
     if delegation is None:
@@ -183,6 +196,7 @@ def check_revocation_signature(session: Session, delegation_id: uuid.UUID, signa
     message = revocation_bytes(delegation_id)
     if principal is None or not verify(principal.public_key, message, signature):
         raise DelegationError(Problem.BAD_SIGNATURE, "revocation not signed by the principal")
+    return delegation
 
 
 _COPIED_FIELDS = (

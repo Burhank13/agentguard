@@ -1,6 +1,7 @@
 """HTTP API for delegations: issue, read, revoke, and who is allowed to do each."""
 
 import datetime as dt
+import hashlib
 import secrets
 import uuid
 from collections.abc import Iterator
@@ -13,11 +14,13 @@ from sqlalchemy.orm import Session
 
 from agentguard.config import Settings, get_settings
 from agentguard.core.crypto import KeyPair, generate_keypair
+from agentguard.core.hashchain import format_timestamp
 from agentguard.db.models import Agent, Principal
 from agentguard.db.session import get_session
 from agentguard.delegation.schema import DelegationPayload
 from agentguard.delegation.service import sign_delegation, sign_revocation
 from agentguard.gateway.app import app
+from tests.conftest import audit_events
 
 TOKEN = secrets.token_urlsafe(32)
 OPERATOR = {"Authorization": f"Bearer {TOKEN}"}
@@ -265,3 +268,82 @@ def test_revoke_unknown_id_is_404(client: TestClient, proof: str) -> None:
             f"/delegations/{delegation_id}/revoke", json={"signature": signature}
         )
     assert response.status_code == 404
+
+
+# --- audit log -----------------------------------------------------------------------
+
+
+def delegation_events(session: Session) -> list[tuple[str, str, dict[str, Any]]]:
+    return audit_events(session, prefix="delegation.")
+
+
+def test_issue_is_logged_as_the_principal(
+    client: TestClient, world: World, app_session: Session
+) -> None:
+    body = world.issue_body()
+    response = client.post("/delegations", json=body)
+    stored = response.json()
+    [(event, actor, payload)] = delegation_events(app_session)
+    assert event == "delegation.issued"
+    assert actor == f"principal:{world.agent.principal_id}"
+    assert payload == {
+        "delegation_id": stored["id"],
+        "principal_id": str(world.agent.principal_id),
+        "agent_id": str(world.agent.id),
+        "payload_sha256": hashlib.sha256(stored["payload_json"].encode()).hexdigest(),
+        "signature": body["signature"],
+    }
+
+
+def test_refused_issue_is_not_logged(
+    client: TestClient, world: World, app_session: Session
+) -> None:
+    response = client.post("/delegations", json=world.issue_body(keys=generate_keypair()))
+    assert response.status_code == 403
+    assert delegation_events(app_session) == []
+
+
+def test_principal_revocation_is_logged_once_as_the_principal(
+    client: TestClient, world: World, app_session: Session
+) -> None:
+    delegation_id = issued(client, world)
+    signature = sign_revocation(uuid.UUID(delegation_id), world.principal_keys.private_key)
+    response = client.post(f"/delegations/{delegation_id}/revoke", json={"signature": signature})
+    client.post(f"/delegations/{delegation_id}/revoke", json={"signature": signature})  # 409
+
+    revocations = delegation_events(app_session)[1:]
+    assert revocations == [
+        (
+            "delegation.revoked",
+            f"principal:{world.agent.principal_id}",
+            {
+                "delegation_id": delegation_id,
+                "revoked_at": format_timestamp(
+                    dt.datetime.fromisoformat(response.json()["revoked_at"])
+                ),
+            },
+        )
+    ]
+
+
+def test_operator_revocation_is_logged_as_the_operator(
+    client: TestClient, world: World, app_session: Session
+) -> None:
+    delegation_id = issued(client, world)
+    client.post(f"/delegations/{delegation_id}/revoke", headers=OPERATOR)
+    [_, (event, actor, payload)] = delegation_events(app_session)
+    assert (event, actor, payload["delegation_id"]) == (
+        "delegation.revoked",
+        "operator",
+        delegation_id,
+    )
+
+
+def test_refused_revocation_is_not_logged(
+    client: TestClient, world: World, app_session: Session
+) -> None:
+    delegation_id = issued(client, world)
+    client.post(f"/delegations/{delegation_id}/revoke")  # no proof
+    stranger = sign_revocation(uuid.UUID(delegation_id), generate_keypair().private_key)
+    client.post(f"/delegations/{delegation_id}/revoke", json={"signature": stranger})
+    assert [event for event, _, _ in delegation_events(app_session)] == ["delegation.issued"]

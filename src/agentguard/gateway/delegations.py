@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from agentguard.audit import events
 from agentguard.db.models import Delegation
 from agentguard.db.session import get_session
 from agentguard.delegation.schema import DelegationPayload
@@ -78,6 +79,7 @@ def revoke_delegation(
     body: RevokeRequest | None = None,
 ) -> DelegationView:
     """Revoke with the principal's signature, or as the operator."""
+    actor = events.OPERATOR
     if not operator:
         if body is None:
             raise HTTPException(
@@ -85,8 +87,9 @@ def revoke_delegation(
                 "send the principal's revocation signature or an operator token",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        check_revocation_signature(session, delegation_id, body.signature)
-    delegation = revoke(session, delegation_id)
+        signed = check_revocation_signature(session, delegation_id, body.signature)
+        actor = events.principal_actor(signed.principal_id)
+    delegation = revoke(session, delegation_id, actor=actor)
     session.commit()
     return _view(session, delegation)
 

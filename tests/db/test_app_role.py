@@ -63,7 +63,7 @@ def make_delegation(session: Session) -> Delegation:
 
 def test_app_login_can_register_issue_and_revoke(app_session: Session) -> None:
     delegation = make_delegation(app_session)
-    revoked = revoke(app_session, delegation.id)  # SELECT ... FOR UPDATE, then UPDATE
+    revoked = revoke(app_session, delegation.id, actor="cli")  # SELECT ... FOR UPDATE, then UPDATE
     assert revoked.revoked_at is not None
 
 
@@ -109,7 +109,7 @@ def test_revocation_cannot_be_undone_or_changed(
 ) -> None:
     session: Session = request.getfixturevalue(session_fixture)
     delegation = make_delegation(session)
-    revoke(session, delegation.id)
+    revoke(session, delegation.id, actor="cli")
     with pytest.raises(IntegrityError) as caught:
         session.execute(
             text(f"UPDATE delegations SET revoked_at = {new_value} WHERE id = :id"),  # noqa: S608
