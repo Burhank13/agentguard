@@ -6,11 +6,12 @@ from sqlalchemy.exc import IntegrityError
 
 from agentguard import __version__
 from agentguard.delegation.service import DelegationError, Problem
-from agentguard.gateway import actions, delegations
+from agentguard.gateway import actions, audit, delegations
 
 app = FastAPI(title="AgentGuard Gateway", version=__version__)
 app.include_router(delegations.router)
 app.include_router(actions.router)
+app.include_router(audit.router)
 
 # HTTP status for each Problem; anything not listed is a 422 (the request made no sense).
 _STATUS_FOR_PROBLEM = {

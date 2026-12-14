@@ -23,6 +23,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from agentguard.audit.writer import append
 from agentguard.config import get_settings
 from agentguard.db.models import AuditLogEntry
 from agentguard.db.roles import ensure_app_login
@@ -136,3 +137,30 @@ def audit_events(session: Session, prefix: str = "") -> list[tuple[str, str, dic
         .order_by(AuditLogEntry.seq)
     )
     return [(row.event_type, row.actor, json.loads(row.payload_json)) for row in rows]
+
+
+@pytest.fixture
+def committed_log(engine: Engine) -> Iterator[None]:
+    """For tests that must commit audit entries: starts empty, wiped afterwards."""
+    with Session(engine) as session:
+        assert audit_events(session) == [], "another test left committed audit entries behind"
+    yield
+    wipe_audit_log(engine)
+
+
+def commit_events(engine: Engine, count: int) -> None:
+    """Commit `count` plain test events (ones the verifier's cross-check ignores)."""
+    with Session(engine) as session, session.begin():
+        for i in range(count):
+            append(session, "test.event", "cli", {"i": i})
+
+
+def tamper_committed(engine: Engine, seq: int) -> None:
+    """As the owner, rewrite one committed entry's payload past the append-only trigger."""
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE audit_log DISABLE TRIGGER audit_log_refuse_change"))
+        conn.execute(
+            text("UPDATE audit_log SET payload_json = :payload WHERE seq = :seq"),
+            {"payload": '{"i":99}', "seq": seq},
+        )
+        conn.execute(text("ALTER TABLE audit_log ENABLE TRIGGER audit_log_refuse_change"))

@@ -3,7 +3,6 @@
 import datetime as dt
 import itertools
 import threading
-from collections.abc import Iterator
 
 import pytest
 from sqlalchemy import Engine, func, select, text
@@ -13,7 +12,6 @@ from agentguard.audit.writer import append
 from agentguard.core.canonical import CanonicalJSONError
 from agentguard.core.hashchain import GENESIS_HASH, ChainError, verify_chain
 from agentguard.db.models import AuditLogEntry
-from tests.conftest import wipe_audit_log
 
 pytestmark = pytest.mark.db
 
@@ -91,14 +89,6 @@ def test_rolled_back_append_leaves_no_gap(app_session: Session) -> None:
 
 
 # --- several writers at once (committed, wiped afterwards) -----------------------------
-
-
-@pytest.fixture
-def committed_log(engine: Engine) -> Iterator[None]:
-    with Session(engine) as session:
-        assert count(session) == 0, "another test left committed audit entries behind"
-    yield
-    wipe_audit_log(engine)
 
 
 @pytest.mark.usefixtures("committed_log")

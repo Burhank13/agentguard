@@ -4,10 +4,6 @@ Tampering runs as the owner, switching off the trigger in its way, the way an in
 with database access would. Every test is rolled back afterwards.
 """
 
-import datetime as dt
-import uuid
-from dataclasses import dataclass
-
 import pytest
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
@@ -17,88 +13,17 @@ from agentguard.audit.verifier import AuditReport, Finding, FindingKind, verify_
 from agentguard.audit.writer import append
 from agentguard.core.crypto import generate_keypair
 from agentguard.core.hashchain import BreakReason
-from agentguard.db.models import ActionRequest, Agent, Delegation, Principal
-from agentguard.delegation.schema import DelegationPayload
-from agentguard.delegation.service import issue, revoke, sign_delegation
+from agentguard.db.models import Principal
+from agentguard.delegation.service import revoke
+from tests.audit_world import World, build_world, record_payment, register
 from tests.conftest import audit_events
 
 pytestmark = pytest.mark.db
 
 
-@dataclass
-class World:
-    principal: Principal
-    agent: Agent
-    delegation: Delegation
-    paid: ActionRequest  # executed
-    unknown: ActionRequest  # provider never answered
-
-
-def register(session: Session) -> tuple[Principal, Agent, str]:
-    principal_keys = generate_keypair()
-    principal = Principal(name="Asha", public_key=principal_keys.public_key)
-    session.add(principal)
-    session.flush()
-    events.principal_registered(session, principal, actor=events.CLI)
-    agent = Agent(
-        principal_id=principal.id, name="booker", public_key=generate_keypair().public_key
-    )
-    session.add(agent)
-    session.flush()
-    events.agent_registered(session, agent, actor=events.CLI)
-    return principal, agent, principal_keys.private_key
-
-
-def record_payment(session: Session, delegation: Delegation, outcome: str | None) -> ActionRequest:
-    """What the gateway records for an allowed payment, ending in `outcome`."""
-    action = ActionRequest(
-        id=uuid.uuid4(),
-        agent_id=delegation.agent_id,
-        delegation_id=delegation.id,
-        merchant="trains.example",
-        amount_minor=2_000,
-        currency="USD",
-        purpose="travel",
-        status="allowed",
-        decision_reason="OK",
-    )
-    session.add(action)
-    session.flush()
-    events.action_decided(session, action)
-    if outcome is None:
-        events.action_outcome_unknown(session, action)
-    else:
-        action.status, action.payment_ref = outcome, f"mock_{action.id.hex[:8]}"
-        session.flush()
-        events.action_paid(session, action)
-    return action
-
-
 @pytest.fixture
 def world(db_session: Session) -> World:
-    principal, agent, private_key = register(db_session)
-    start = dt.datetime.now(dt.UTC).replace(microsecond=0)
-    payload = DelegationPayload(
-        principal_id=principal.id,
-        agent_id=agent.id,
-        agent_public_key=agent.public_key,
-        spend_cap_minor=10_000,
-        currency="USD",
-        period="week",
-        merchant_allowlist=["trains.example"],
-        purpose="travel",
-        approval_threshold_minor=5_000,
-        not_before=start,
-        expires_at=start + dt.timedelta(days=30),
-    )
-    delegation = issue(db_session, payload, sign_delegation(payload, private_key))
-    return World(
-        principal,
-        agent,
-        delegation,
-        paid=record_payment(db_session, delegation, "executed"),
-        unknown=record_payment(db_session, delegation, None),
-    )
+    return build_world(db_session)
 
 
 def tamper(session: Session, statement: str, *, bypass: str = "", **params: object) -> None:

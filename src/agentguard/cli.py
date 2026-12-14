@@ -27,6 +27,8 @@ from sqlalchemy.orm import Session
 from agentguard import __version__
 from agentguard.agent_client import GatewayClient, GatewayUnreachable
 from agentguard.audit import events
+from agentguard.audit.query import DEFAULT_PAGE, MAX_PAGE, read_entries
+from agentguard.audit.verifier import AuditReport, verify_database
 from agentguard.config import get_settings
 from agentguard.core.crypto import (
     CryptoError,
@@ -34,9 +36,10 @@ from agentguard.core.crypto import (
     public_key_from_private,
     validate_public_key,
 )
+from agentguard.core.hashchain import format_timestamp
 from agentguard.db.models import Agent, Delegation, Principal
 from agentguard.db.roles import APP_ROLE, RoleError, ensure_app_login
-from agentguard.db.session import get_session_factory
+from agentguard.db.session import get_engine, get_session_factory
 from agentguard.delegation.schema import DelegationPayload
 from agentguard.delegation.service import (
     DelegationError,
@@ -59,6 +62,8 @@ app.add_typer(agent_app, name="agent")
 app.add_typer(delegation_app, name="delegation")
 db_app = typer.Typer(help="Database administration (runs as the owner).", no_args_is_help=True)
 app.add_typer(db_app, name="db")
+audit_app = typer.Typer(help="Read and verify the audit log.", no_args_is_help=True)
+app.add_typer(audit_app, name="audit")
 
 
 @app.callback()
@@ -244,6 +249,40 @@ def delegation_revoke(delegation_id: uuid.UUID) -> None:
     typer.echo(f"revoked: {delegation_id}")
 
 
+@audit_app.command("verify")
+def audit_verify() -> None:
+    """Check the log's hash chain and the database against it. Exit code 1 if tampered."""
+    try:
+        report = verify_database(get_engine())
+    except OperationalError:
+        _fail("cannot reach the database; is `docker compose up -d` running?")
+    _print_report(report)
+    if not report.ok:
+        raise typer.Exit(code=1)
+
+
+@audit_app.command("show")
+def audit_show(
+    agent: Annotated[uuid.UUID | None, typer.Option(help="Only entries about this agent")] = None,
+    from_seq: Annotated[int, typer.Option(min=1, help="First seq to show")] = 1,
+    limit: Annotated[int, typer.Option(min=1, max=MAX_PAGE, help="Most entries to show")] = (
+        DEFAULT_PAGE
+    ),
+) -> None:
+    """Print log entries, oldest first. Does not check hashes: use `audit verify` for that."""
+    with _transaction() as session:
+        page = read_entries(session, agent_id=agent, from_seq=from_seq, limit=limit)
+    if not page.entries:
+        typer.echo("no entries")
+    for entry in page.entries:
+        typer.echo(
+            f"{entry.seq:>6}  {format_timestamp(entry.created_at)}  {entry.event_type:<24} "
+            f"{entry.actor}  {entry.payload_json}"
+        )
+    if page.next_from_seq is not None:
+        typer.echo(f"more: --from-seq {page.next_from_seq}")
+
+
 @db_app.command("create-app-user")
 def db_create_app_user() -> None:
     """Create the restricted login from APP_DATABASE_URL, or reset its password."""
@@ -264,6 +303,25 @@ def db_create_app_user() -> None:
     finally:
         owner.dispose()
     typer.echo(f"app login ready: {app_url.username} (member of {APP_ROLE})")
+
+
+def _print_report(report: AuditReport) -> None:
+    chain = report.chain
+    if chain.problem is not None:
+        problem = chain.problem
+        typer.echo(f"AUDIT LOG BROKEN at seq {problem.seq}: {problem.reason} ({problem.detail})")
+        typer.echo(f"entries verified before the break: {chain.entries_checked}")
+        typer.echo("database not cross-checked: the log from that point on cannot be trusted")
+        return
+    typer.echo(f"audit log intact: {chain.entries_checked} entries, last seq {chain.last_seq}")
+    typer.echo(f"head hash: {chain.last_hash}")
+    if not report.findings:
+        typer.echo("database matches the log")
+        return
+    typer.echo(f"DATABASE DOES NOT MATCH THE LOG ({len(report.findings)} findings):")
+    for finding in report.findings:
+        at = f" (log seq {finding.seq})" if finding.seq is not None else ""
+        typer.echo(f"  {finding.kind} {finding.subject}{at}: {finding.detail}")
 
 
 def _fail(message: str) -> NoReturn:
