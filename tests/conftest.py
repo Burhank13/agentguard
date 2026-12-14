@@ -110,3 +110,16 @@ def db_session(engine: Engine) -> Iterator[Session]:
 def app_session(app_engine: Engine) -> Iterator[Session]:
     """An app-login session whose changes are rolled back when the test ends."""
     yield from _rolled_back_session(app_engine)
+
+
+def wipe_audit_log(engine: Engine) -> None:
+    """Remove committed audit entries after a test that had to commit them.
+
+    The log is append-only even for the owner, so this switches the refusal trigger off
+    for one transaction. ALTER TABLE is transactional: if anything fails, it stays on.
+    Only tests do this; it is the insider power that the hash chain and anchoring expose.
+    """
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE audit_log DISABLE TRIGGER audit_log_refuse_change"))
+        connection.execute(text("DELETE FROM audit_log"))
+        connection.execute(text("ALTER TABLE audit_log ENABLE TRIGGER audit_log_refuse_change"))
