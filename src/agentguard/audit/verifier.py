@@ -4,11 +4,12 @@ Two questions:
 
 1. Is the log intact? Every entry's hashes are recomputed and every link is followed
    (`core.hashchain.verify_chain`). The first broken seq is reported, with the reason.
-2. Does the database still say what the log says? Each principal, agent, delegation and
-   payment request is compared with the events that recorded it. A public key that
-   differs from its registration, a delegation whose payload changed or whose revocation
-   was undone, a payment whose amount or outcome changed, a row with no event, an event
-   with no row: each is reported as a finding.
+2. Does the database still say what the log says? Each principal, agent, delegation,
+   payment request and approval decision is compared with the events that recorded it.
+   A public key that differs from its registration, a delegation whose payload changed or
+   whose revocation was undone, a payment whose amount or outcome changed, an approval
+   whose decider changed, a row with no event, an event with no row: each is reported as
+   a finding.
 
 The cross-check only runs on an intact log: events after a break cannot be trusted, so
 comparing against them would only produce noise.
@@ -29,7 +30,14 @@ from sqlalchemy.orm import Session
 
 from agentguard.audit.events import EventType
 from agentguard.core.hashchain import AuditEntry, ChainResult, format_timestamp, verify_chain
-from agentguard.db.models import ActionRequest, Agent, AuditLogEntry, Delegation, Principal
+from agentguard.db.models import (
+    ActionRequest,
+    Agent,
+    Approval,
+    AuditLogEntry,
+    Delegation,
+    Principal,
+)
 from agentguard.delegation.service import columns_match_payload
 
 READ_BATCH = 1_000  # log entries fetched from the database at a time
@@ -65,6 +73,7 @@ class AuditReport:
 @dataclass(frozen=True)
 class _Event:
     seq: int
+    actor: str
     payload: dict[str, Any]
 
 
@@ -82,9 +91,12 @@ class _Events:
         try:
             payload = json.loads(entry.payload_json)
             subject_id = payload[_SUBJECT_FIELD[EventType(entry.event_type)]]
-            self.by_type[entry.event_type][subject_id] = _Event(entry.seq, payload)
+            self.by_type[entry.event_type][subject_id] = _Event(entry.seq, entry.actor, payload)
         except (ValueError, KeyError, TypeError):
             return
+
+    def get(self, event_type: EventType, subject_id: str) -> _Event | None:
+        return self.by_type[event_type].get(subject_id)
 
     def pop(self, event_type: EventType, subject_id: str) -> _Event | None:
         return self.by_type[event_type].pop(subject_id, None)
@@ -96,6 +108,8 @@ _SUBJECT_FIELD = {
     EventType.DELEGATION_ISSUED: "delegation_id",
     EventType.DELEGATION_REVOKED: "delegation_id",
     EventType.ACTION_DECIDED: "action_id",
+    EventType.ACTION_APPROVED: "action_id",
+    EventType.ACTION_REJECTED: "action_id",
     EventType.ACTION_EXECUTED: "action_id",
     EventType.ACTION_FAILED: "action_id",
     EventType.ACTION_OUTCOME_UNKNOWN: "action_id",
@@ -214,10 +228,51 @@ def _check_delegations(session: Session, events: _Events) -> Iterator[Finding]:
     yield from _missing(events, EventType.DELEGATION_REVOKED, "delegation")
 
 
+_DECISIONS = {
+    EventType.ACTION_APPROVED: "approved",
+    EventType.ACTION_REJECTED: "rejected",
+}
 _OUTCOMES = {
     EventType.ACTION_EXECUTED: "executed",
     EventType.ACTION_FAILED: "failed",
 }
+
+
+def _check_approvals(session: Session, events: _Events) -> Iterator[Finding]:
+    """Each approvals row against its event. Reads the events without using them up:
+    `_check_actions` needs them too, for the request's status."""
+    rows = {str(row.action_request_id): row for row in session.scalars(select(Approval))}
+    for action_id, approval in sorted(rows.items()):
+        subject = f"approval:{approval.id}"
+        logged_as = {
+            decision: event
+            for event_type, decision in _DECISIONS.items()
+            if (event := events.get(event_type, action_id)) is not None
+        }
+        logged = logged_as.get(approval.decision)
+        if logged is None:
+            yield Finding(FindingKind.NOT_LOGGED, subject, None, f"no {approval.decision} event")
+            continue
+        changed = _differences(
+            logged.payload | {"decided_by": logged.actor},
+            {
+                "approval_id": str(approval.id),
+                "decided_by": approval.decided_by,
+                "reason": approval.reason,
+                "decided_at": format_timestamp(approval.decided_at),
+            },
+        )
+        if changed:
+            yield Finding(FindingKind.ROW_CHANGED, subject, logged.seq, changed)
+    for event_type in _DECISIONS:
+        for action_id, event in sorted(events.by_type[event_type].items()):
+            if action_id not in rows:
+                yield Finding(
+                    FindingKind.ROW_MISSING,
+                    f"approval:{event.payload.get('approval_id')}",
+                    event.seq,
+                    f"{event_type} has no row",
+                )
 
 
 def _check_actions(session: Session, events: _Events) -> Iterator[Finding]:
@@ -236,11 +291,17 @@ def _check_actions(session: Session, events: _Events) -> Iterator[Finding]:
             "purpose": action.purpose,
             "reason": action.decision_reason,
         }
-        # What the log says now: the payment outcome if there is one, else the decision.
-        # An unknown outcome leaves the decision's status ("allowed") as it was.
+        # What the log says now, latest event winning: the decision, then an approval
+        # decision if there is one, then the payment outcome if there is one.
+        # An unknown outcome leaves the status ("allowed" / "approved") as it was.
         events.pop(EventType.ACTION_OUTCOME_UNKNOWN, str(action.id))
         logged = decided.payload | {"payment_ref": None}
         last_seq = decided.seq
+        for event_type, decision_status in _DECISIONS.items():
+            approval = events.pop(event_type, str(action.id))
+            if approval is not None:
+                logged |= {"status": decision_status}
+                last_seq = approval.seq
         for event_type, outcome_status in _OUTCOMES.items():
             outcome = events.pop(event_type, str(action.id))
             if outcome is not None:
@@ -251,7 +312,12 @@ def _check_actions(session: Session, events: _Events) -> Iterator[Finding]:
         )
         if changed:
             yield Finding(FindingKind.ROW_CHANGED, subject, last_seq, changed)
-    for event_type in (EventType.ACTION_DECIDED, *_OUTCOMES, EventType.ACTION_OUTCOME_UNKNOWN):
+    for event_type in (
+        EventType.ACTION_DECIDED,
+        *_DECISIONS,
+        *_OUTCOMES,
+        EventType.ACTION_OUTCOME_UNKNOWN,
+    ):
         yield from _missing(events, event_type, "action")
 
 
@@ -259,6 +325,7 @@ _CHECKS: tuple[Callable[[Session, _Events], Iterator[Finding]], ...] = (
     _check_principals,
     _check_agents,
     _check_delegations,
+    _check_approvals,  # before _check_actions, which uses up the decision events
     _check_actions,
 )
 

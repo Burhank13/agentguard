@@ -1,8 +1,9 @@
 """Application settings, loaded from environment variables and `.env`."""
 
+import datetime as dt
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,13 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     # Bearer token for operator-only API calls. None or blank disables operator access.
     operator_token: SecretStr | None = None
+    # How long a request above the approval threshold waits for a human. After that the
+    # gateway rejects it (reason EXPIRED) and it stops reserving part of the cap.
+    approval_ttl_seconds: int = Field(default=900, gt=0, le=7 * 24 * 3600)
+
+    @property
+    def approval_ttl(self) -> dt.timedelta:
+        return dt.timedelta(seconds=self.approval_ttl_seconds)
 
 
 @lru_cache

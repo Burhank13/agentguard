@@ -56,6 +56,21 @@ def add_request(session: Session, delegation: Delegation, **overrides: Any) -> A
 
 
 def set_status(session: Session, row: ActionRequest, status: str) -> None:
+    """Move a request to `status`, first recording the decision if it is leaving pending.
+
+    Migration 0007 refuses approved / rejected without a matching approvals row.
+    """
+    current = session.scalar(
+        text("SELECT status FROM action_requests WHERE id = :id"), {"id": row.id}
+    )
+    if current == "pending_approval" and status in ("approved", "rejected"):
+        session.execute(
+            text(
+                "INSERT INTO approvals (id, action_request_id, decision, decided_by, decided_at)"
+                " VALUES (gen_random_uuid(), :id, :decision, 'cli', now())"
+            ),
+            {"id": row.id, "decision": status},
+        )
     session.execute(
         text("UPDATE action_requests SET status = :status WHERE id = :id"),
         {"status": status, "id": row.id},

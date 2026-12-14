@@ -62,6 +62,26 @@ def record_payment(session: Session, delegation: Delegation, outcome: str | None
     return action
 
 
+def record_pending(session: Session, delegation: Delegation) -> ActionRequest:
+    """What the gateway records for a request above the approval threshold."""
+    action = ActionRequest(
+        id=uuid.uuid4(),
+        agent_id=delegation.agent_id,
+        delegation_id=delegation.id,
+        merchant="trains.example",
+        amount_minor=6_000,
+        currency="USD",
+        purpose="travel",
+        status="pending_approval",
+        decision_reason="NEEDS_APPROVAL",
+        created_at=dt.datetime.now(dt.UTC),
+    )
+    session.add(action)
+    session.flush()
+    events.action_decided(session, action)
+    return action
+
+
 def build_world(session: Session) -> World:
     """Everything recorded the way the CLI and gateway record it: a principal and agent,
     a delegation, one executed payment and one whose outcome is unknown (7 log entries)."""

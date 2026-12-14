@@ -160,7 +160,7 @@ def agent_pay(
     except GatewayUnreachable as exc:
         _fail(f"cannot reach the gateway at {gateway}: {exc}")
 
-    if reply.status_code != 200:
+    if reply.status_code not in (200, 202):  # 202: waiting for approval
         detail = reply.body.get("detail", reply.body)
         text = detail if isinstance(detail, str) else json.dumps(detail, sort_keys=True)
         _fail(f"gateway refused the request (HTTP {reply.status_code}): {text}")

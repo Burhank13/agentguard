@@ -4,18 +4,21 @@ Tampering runs as the owner, switching off the trigger in its way, the way an in
 with database access would. Every test is rolled back afterwards.
 """
 
+import datetime as dt
+
 import pytest
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
+from agentguard.approvals.service import approve, expire_pending, reject
 from agentguard.audit import events
 from agentguard.audit.verifier import AuditReport, Finding, FindingKind, verify_database, verify_log
 from agentguard.audit.writer import append
 from agentguard.core.crypto import generate_keypair
 from agentguard.core.hashchain import BreakReason
-from agentguard.db.models import Principal
+from agentguard.db.models import ActionRequest, Principal
 from agentguard.delegation.service import revoke
-from tests.audit_world import World, build_world, record_payment, register
+from tests.audit_world import World, build_world, record_payment, record_pending, register
 from tests.conftest import audit_events
 
 pytestmark = pytest.mark.db
@@ -264,3 +267,80 @@ def test_deleted_principal_is_reported(db_session: Session, world: World) -> Non
         (FindingKind.ROW_MISSING, "principal"),
         (FindingKind.ROW_MISSING, "agent"),
     }
+
+
+# --- approvals -------------------------------------------------------------------------
+
+TTL = dt.timedelta(minutes=15)
+
+
+def approved_and_paid(session: Session, world: World) -> ActionRequest:
+    """A pending request a human approved, then paid (approved -> executed)."""
+    action = record_pending(session, world.delegation)
+    approve(session, action.id, actor="operator", now=dt.datetime.now(dt.UTC), approval_ttl=TTL)
+    action.status, action.payment_ref = "executed", "mock_approved"
+    session.flush()
+    events.action_paid(session, action)
+    return action
+
+
+def test_approved_and_expired_requests_verify(db_session: Session, world: World) -> None:
+    approved_and_paid(db_session, world)
+    stale = record_pending(db_session, world.delegation)
+    expire_pending(
+        db_session, now=stale.created_at + TTL, approval_ttl=TTL
+    )  # rejected by the gateway
+    report = verify_log(db_session)
+    assert report.ok, report.findings
+
+
+def test_changed_decider_is_reported(db_session: Session, world: World) -> None:
+    action = approved_and_paid(db_session, world)
+    tamper(
+        db_session,
+        "UPDATE approvals SET decided_by = 'principal:someone-else' WHERE action_request_id = :id",
+        id=action.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert finding.kind is FindingKind.ROW_CHANGED
+    assert finding.subject.startswith("approval:")
+    assert finding.seq == seq_of(db_session, "action.approved", action_id=str(action.id))
+    assert finding.detail == "differs from log: decided_by"
+
+
+def test_deleted_approval_is_reported(db_session: Session, world: World) -> None:
+    action = approved_and_paid(db_session, world)
+    tamper(db_session, "DELETE FROM approvals WHERE action_request_id = :id", id=action.id)
+    finding = only_finding(verify_log(db_session))
+    assert finding.kind is FindingKind.ROW_MISSING
+    assert finding.seq == seq_of(db_session, "action.approved", action_id=str(action.id))
+
+
+def test_approval_with_no_event_is_reported(db_session: Session, world: World) -> None:
+    # Recorded straight into the table: no one is on record as having decided it.
+    action = record_pending(db_session, world.delegation)
+    tamper(
+        db_session,
+        "INSERT INTO approvals (id, action_request_id, decision, decided_by, decided_at)"
+        " VALUES (gen_random_uuid(), :id, 'approved', 'operator', now())",
+        id=action.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.detail) == (FindingKind.NOT_LOGGED, "no approved event")
+
+
+def test_rejected_request_moved_back_to_pending_is_reported(
+    db_session: Session, world: World
+) -> None:
+    action = record_pending(db_session, world.delegation)
+    reject(db_session, action.id, actor="operator", now=dt.datetime.now(dt.UTC), approval_ttl=TTL)
+    tamper(
+        db_session,
+        "UPDATE action_requests SET status = 'pending_approval' WHERE id = :id",
+        bypass="action_requests.action_requests_check_status",
+        id=action.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.subject) == (FindingKind.ROW_CHANGED, f"action:{action.id}")
+    assert finding.seq == seq_of(db_session, "action.rejected", action_id=str(action.id))
+    assert finding.detail == "differs from log: status"

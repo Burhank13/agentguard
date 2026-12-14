@@ -81,7 +81,8 @@ class GatewayClient:
         currency: str,
         purpose: str,
     ) -> GatewayReply:
-        """Ask the gateway to pay. A 200 reply carries its decision, which may be a denial."""
+        """Ask the gateway to pay. A 200 reply carries its decision, which may be a denial;
+        a 202 reply means the request waits for a human."""
         payload = {
             "delegation_id": str(delegation_id),
             "merchant": merchant,

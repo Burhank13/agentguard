@@ -21,7 +21,7 @@ from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 from typer.testing import CliRunner, Result
 
-from agentguard import cli
+from agentguard import cli, spending
 from agentguard.agent_client import GatewayClient, GatewayReply
 from agentguard.core.crypto import KeyPair, generate_keypair
 from agentguard.core.hashchain import verify_chain
@@ -36,7 +36,6 @@ from agentguard.db.models import (
 from agentguard.db.session import get_session
 from agentguard.delegation.schema import DelegationPayload
 from agentguard.delegation.service import issue, sign_delegation
-from agentguard.gateway import actions
 from agentguard.gateway.actions import get_payment_adapter
 from agentguard.gateway.app import app
 from agentguard.payments.mock import MockPaymentAdapter
@@ -150,14 +149,14 @@ def slow_decisions(monkeypatch: pytest.MonkeyPatch) -> None:
     With the delegation row locked, the next request waits and then sees this one. Without
     the lock, every request would read the same spend and all would be allowed.
     """
-    read_spend = actions._spend_so_far
+    read_spend = spending.spend_so_far
 
     def slowly(*args: Any, **kwargs: Any) -> int:
         spent = read_spend(*args, **kwargs)
         time.sleep(0.2)
         return spent
 
-    monkeypatch.setattr(actions, "_spend_so_far", slowly)
+    monkeypatch.setattr(spending, "spend_so_far", slowly)
 
 
 def pay_in_parallel(gateway_url: str, world: LiveWorld, amounts: list[int]) -> list[GatewayReply]:

@@ -307,7 +307,8 @@ def test_above_threshold_waits_for_approval_and_is_not_paid(
     app_session: Session,
 ) -> None:
     response = pay(client, world, clock, amount_minor=5_001)
-    result = decided(response)
+    assert response.status_code == 202, response.text  # accepted, not yet decided
+    result = response.json()
     assert (result["status"], result["reason"]) == ("pending_approval", "NEEDS_APPROVAL")
     assert stored(app_session, response).status == "pending_approval"
     assert adapter.payments == []
@@ -320,6 +321,18 @@ def test_pending_approval_counts_toward_the_cap(
     pay(client, world, clock, amount_minor=6_000)
     assert decided(pay(client, world, clock, amount_minor=4_001))["reason"] == "OVER_CAP"
     assert decided(pay(client, world, clock, amount_minor=4_000))["status"] == "executed"
+
+
+def test_expired_pending_request_stops_reserving_the_cap(
+    client: TestClient, world: World, clock: Clock
+) -> None:
+    # Nobody approved it in time, so it can never be paid: it must not block other spending,
+    # even before the expiry sweep has marked it rejected.
+    pay(client, world, clock, amount_minor=6_000)
+    clock.now = NOW + dt.timedelta(minutes=14, seconds=59)
+    assert decided(pay(client, world, clock, amount_minor=4_001))["reason"] == "OVER_CAP"
+    clock.now = NOW + dt.timedelta(minutes=15)
+    assert decided(pay(client, world, clock, amount_minor=4_001))["status"] == "executed"
 
 
 # --- payment outcomes --------------------------------------------------------------------

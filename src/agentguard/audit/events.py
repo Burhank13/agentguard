@@ -23,7 +23,14 @@ from sqlalchemy.orm import Session
 
 from agentguard.audit.writer import append
 from agentguard.core.hashchain import format_timestamp
-from agentguard.db.models import ActionRequest, Agent, AuditLogEntry, Delegation, Principal
+from agentguard.db.models import (
+    ActionRequest,
+    Agent,
+    Approval,
+    AuditLogEntry,
+    Delegation,
+    Principal,
+)
 
 CLI = "cli"
 OPERATOR = "operator"
@@ -36,6 +43,8 @@ class EventType(StrEnum):
     DELEGATION_ISSUED = "delegation.issued"
     DELEGATION_REVOKED = "delegation.revoked"
     ACTION_DECIDED = "action.decided"
+    ACTION_APPROVED = "action.approved"
+    ACTION_REJECTED = "action.rejected"
     ACTION_EXECUTED = "action.executed"
     ACTION_FAILED = "action.failed"
     ACTION_OUTCOME_UNKNOWN = "action.outcome_unknown"
@@ -119,6 +128,28 @@ def action_decided(session: Session, action: ActionRequest) -> AuditLogEntry:
             "purpose": action.purpose,
             "status": action.status,
             "reason": action.decision_reason,
+        },
+    )
+
+
+def approval_recorded(session: Session, approval: Approval) -> AuditLogEntry:
+    """A decision on a request that needed approval. The actor is whoever decided:
+    a human, or the gateway when it rejected on its own (expired, failed re-check)."""
+    if approval.decision == "approved":
+        event = EventType.ACTION_APPROVED
+    elif approval.decision == "rejected":
+        event = EventType.ACTION_REJECTED
+    else:
+        raise ValueError(f"unknown decision {approval.decision!r}")
+    return append(
+        session,
+        event,
+        approval.decided_by,
+        {
+            "action_id": str(approval.action_request_id),
+            "approval_id": str(approval.id),
+            "reason": approval.reason,
+            "decided_at": format_timestamp(approval.decided_at),
         },
     )
 

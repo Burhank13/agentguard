@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -25,6 +26,8 @@ from agentguard.db.base import Base
 __all__ = [
     "ActionRequest",
     "Agent",
+    "Alert",
+    "Approval",
     "AuditLogEntry",
     "Base",
     "Delegation",
@@ -49,6 +52,10 @@ ACTION_STATUSES = (
     "executed",
     "failed",
 )
+
+
+def _sql_list(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{v}'" for v in values)
 
 
 def _created_at() -> Mapped[dt.datetime]:
@@ -157,19 +164,25 @@ class ActionRequest(Base):
         ),
         CheckConstraint("amount_minor > 0", name="amount_positive"),
         CheckConstraint("char_length(currency) = 3", name="currency_length"),
-        CheckConstraint(
-            "status IN (" + ", ".join(f"'{s}'" for s in ACTION_STATUSES) + ")", name="status"
-        ),
+        CheckConstraint(f"status IN ({_sql_list(ACTION_STATUSES)})", name="status"),
         CheckConstraint(
             "payment_ref IS NULL OR status IN ('executed', 'failed')",
             name="payment_ref_after_payment",
         ),
         # Spend so far: sum one delegation's payments since the start of its period.
         Index("ix_action_requests_delegation_id_created_at", "delegation_id", "created_at"),
+        # The monitor: one agent's recent requests.
+        Index("ix_action_requests_agent_id_created_at", "agent_id", "created_at"),
+        # The approval queue: pending requests, oldest first.
+        Index(
+            "ix_action_requests_pending",
+            "created_at",
+            postgresql_where=text("status = 'pending_approval'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"), index=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"))
     # Null when the request named no delegation the agent holds; it is still recorded.
     delegation_id: Mapped[uuid.UUID | None] = mapped_column()
     merchant: Mapped[str] = mapped_column(String(253))  # the longest DNS name
@@ -180,6 +193,56 @@ class ActionRequest(Base):
     decision_reason: Mapped[str] = mapped_column(String(30))
     # The payment provider's id for the attempt; set once, when the payment finishes.
     payment_ref: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[dt.datetime] = _created_at()
+
+
+APPROVAL_DECISIONS = ("approved", "rejected")
+ALERT_SEVERITIES = ("low", "medium", "high")
+
+
+class Approval(Base):
+    """The decision on a request that needed approval. At most one per request.
+
+    Migration 0007 keeps this and the request's status in step: a decision can only be
+    recorded while the request is pending, and the request can only become approved or
+    rejected once the matching decision is recorded.
+    """
+
+    __tablename__ = "approvals"
+    __table_args__ = (
+        CheckConstraint(f"decision IN ({_sql_list(APPROVAL_DECISIONS)})", name="decision"),
+        # A reason code says why the gateway rejected on its own (e.g. EXPIRED, OVER_CAP).
+        CheckConstraint("decision = 'rejected' OR reason IS NULL", name="reason_only_on_rejection"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    action_request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("action_requests.id"), unique=True
+    )
+    decision: Mapped[str] = mapped_column(String(10))
+    decided_by: Mapped[str] = mapped_column(String(200))  # an audit actor, e.g. principal:<id>
+    reason: Mapped[str | None] = mapped_column(String(30))
+    # The gateway's clock, like action_requests.created_at; no database default.
+    decided_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Alert(Base):
+    """Something the monitor flagged about an agent."""
+
+    __tablename__ = "alerts"
+    __table_args__ = (
+        CheckConstraint("rule ~ '^[a-z][a-z_]{0,29}$'", name="rule"),
+        CheckConstraint(f"severity IN ({_sql_list(ALERT_SEVERITIES)})", name="severity"),
+        Index("ix_alerts_agent_id_created_at", "agent_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agents.id"))
+    rule: Mapped[str] = mapped_column(String(30))
+    severity: Mapped[str] = mapped_column(String(6))
+    # Never signed or hashed from here (the audit event carries its own canonical copy),
+    # so JSONB is fine.
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[dt.datetime] = _created_at()
 
 

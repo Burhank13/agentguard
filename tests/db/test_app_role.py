@@ -84,7 +84,7 @@ def test_app_login_is_not_the_owner(app_session: Session) -> None:
         "TRUNCATE delegations",
         "UPDATE principals SET public_key = 'swapped'",
         "UPDATE agents SET public_key = 'swapped'",
-        "UPDATE agents SET status = 'frozen'",
+        "UPDATE agents SET name = 'renamed'",  # only status may change (freezing)
         "UPDATE delegations SET payload_json = '{}'",
         "UPDATE delegations SET spend_cap_minor = 1",
         "SELECT * FROM alembic_version",
