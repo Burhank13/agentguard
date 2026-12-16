@@ -26,6 +26,14 @@ from sqlalchemy.orm import Session
 
 from agentguard import __version__
 from agentguard.agent_client import GatewayClient, GatewayUnreachable
+from agentguard.approvals.service import (
+    ApprovalError,
+    Outcome,
+    approve_and_pay,
+    expires_at,
+    pending,
+    reject,
+)
 from agentguard.audit import events
 from agentguard.audit.query import DEFAULT_PAGE, MAX_PAGE, read_entries
 from agentguard.audit.verifier import AuditReport, verify_database
@@ -48,6 +56,8 @@ from agentguard.delegation.service import (
     sign_delegation,
     verify_delegation,
 )
+from agentguard.payments.default import get_payment_adapter
+from agentguard.spending import PaymentOutcomeUnknown
 
 app = typer.Typer(
     help="AgentGuard: a trust layer for AI agents that spend money.", no_args_is_help=True
@@ -64,6 +74,10 @@ db_app = typer.Typer(help="Database administration (runs as the owner).", no_arg
 app.add_typer(db_app, name="db")
 audit_app = typer.Typer(help="Read and verify the audit log.", no_args_is_help=True)
 app.add_typer(audit_app, name="audit")
+approvals_app = typer.Typer(
+    help="Decide payments waiting for approval (as the operator).", no_args_is_help=True
+)
+app.add_typer(approvals_app, name="approvals")
 
 
 @app.callback()
@@ -283,6 +297,73 @@ def audit_show(
         typer.echo(f"more: --from-seq {page.next_from_seq}")
 
 
+@approvals_app.command("list")
+def approvals_list(
+    agent: Annotated[uuid.UUID | None, typer.Option(help="Only this agent's requests")] = None,
+) -> None:
+    """List payments waiting for a decision, oldest first."""
+    ttl = get_settings().approval_ttl
+    now = _now()
+    with _transaction() as session:
+        waiting = pending(session, agent_id=agent)
+    if not waiting:
+        typer.echo("nothing waiting for approval")
+    for action in waiting:
+        deadline = expires_at(action, ttl)
+        late = "  EXPIRED" if now >= deadline else ""
+        typer.echo(
+            f"{action.id}  {action.amount_minor} {action.currency}  {action.merchant}"
+            f"  {action.purpose}  agent {action.agent_id}"
+            f"  expires {_format_time(deadline)}{late}"
+        )
+
+
+@approvals_app.command("approve")
+def approvals_approve(action_id: uuid.UUID) -> None:
+    """Approve a payment and pay it, if the policy still allows it. Exit 0 if paid, else 2."""
+    with _session() as session:
+        try:
+            outcome = approve_and_pay(
+                session,
+                get_payment_adapter(),
+                action_id,
+                actor=events.CLI,
+                now=_now(),
+                approval_ttl=get_settings().approval_ttl,
+            )
+        except PaymentOutcomeUnknown:
+            _fail(f"approved, but the payment outcome is unknown for {action_id}")
+    _print_outcome(outcome)
+    if outcome.action.status != "executed":
+        raise typer.Exit(code=2)
+
+
+@approvals_app.command("reject")
+def approvals_reject(action_id: uuid.UUID) -> None:
+    """Reject a payment that is waiting for approval."""
+    with _transaction() as session:
+        outcome = reject(
+            session,
+            action_id,
+            actor=events.CLI,
+            now=_now(),
+            approval_ttl=get_settings().approval_ttl,
+        )
+    _print_outcome(outcome)
+
+
+def _print_outcome(outcome: Outcome) -> None:
+    typer.echo(f"request id: {outcome.action.id}")
+    typer.echo(f"status:     {outcome.action.status}")
+    typer.echo(f"decided by: {outcome.approval.decided_by}")
+    if outcome.approval.reason:
+        typer.echo(f"reason:     {outcome.approval.reason}")
+    if outcome.detail:
+        typer.echo(f"detail:     {outcome.detail}")
+    if outcome.action.payment_ref:
+        typer.echo(f"reference:  {outcome.action.payment_ref}")
+
+
 @db_app.command("create-app-user")
 def db_create_app_user() -> None:
     """Create the restricted login from APP_DATABASE_URL, or reset its password."""
@@ -324,23 +405,35 @@ def _print_report(report: AuditReport) -> None:
         typer.echo(f"  {finding.kind} {finding.subject}{at}: {finding.detail}")
 
 
+def _now() -> dt.datetime:
+    """The clock for approval deadlines. A function, so tests can pin it."""
+    return dt.datetime.now(dt.UTC)
+
+
 def _fail(message: str) -> NoReturn:
     typer.echo(f"Error: {message}", err=True)
     raise typer.Exit(code=1)
 
 
 @contextmanager
-def _transaction() -> Iterator[Session]:
-    """A session that commits on success, rolls back on error and reports errors plainly."""
+def _session() -> Iterator[Session]:
+    """A session for code that commits itself; reports errors plainly."""
     try:
-        with get_session_factory()() as session, session.begin():
+        with get_session_factory()() as session:
             yield session
-    except DelegationError as exc:
+    except (DelegationError, ApprovalError) as exc:
         _fail(str(exc))
     except IntegrityError:
         _fail("that public key is already registered")
     except OperationalError:
         _fail("cannot reach the database; is `docker compose up -d` running?")
+
+
+@contextmanager
+def _transaction() -> Iterator[Session]:
+    """A session that commits on success and rolls back on error."""
+    with _session() as session, session.begin():
+        yield session
 
 
 def _check_name(name: str) -> None:

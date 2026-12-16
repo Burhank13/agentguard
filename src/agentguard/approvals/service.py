@@ -11,6 +11,9 @@ and reserves its amount. From there it ends one of three ways:
 - expiry: nobody decided within the approval TTL. The gateway rejects it with reason
   `EXPIRED`, whether the sweep (`expire_pending`) or a late approve / reject finds it first.
 
+Who may decide: the principal who granted the delegation (proven by their signature over
+`decision_bytes`), or the operator. Never the agent: it holds neither.
+
 Each decision writes an `approvals` row, then moves the request's status (the database
 refuses the move without that row), then logs `action.approved` / `action.rejected`.
 Functions here flush but do not commit, except `approve_and_pay`, which must commit
@@ -27,8 +30,10 @@ from sqlalchemy.orm import Session
 
 from agentguard import spending
 from agentguard.audit import events
+from agentguard.core.canonical import canonical_json
+from agentguard.core.crypto import sign, verify
 from agentguard.core.policy import Decision, PaymentRequest, Reason
-from agentguard.db.models import ActionRequest, Agent, Approval
+from agentguard.db.models import ActionRequest, Agent, Approval, Delegation, Principal
 from agentguard.payments.base import PaymentAdapter
 
 EXPIRED = "EXPIRED"
@@ -37,13 +42,54 @@ EXPIRED = "EXPIRED"
 class Problem(StrEnum):
     NOT_FOUND = "NOT_FOUND"
     NOT_PENDING = "NOT_PENDING"  # already decided (or never needed a decision)
+    BAD_SIGNATURE = "BAD_SIGNATURE"
 
 
 class ApprovalError(Exception):
-    def __init__(self, problem: Problem, action_id: uuid.UUID) -> None:
-        super().__init__(f"action {action_id}: {problem}")
+    def __init__(self, problem: Problem, message: str) -> None:
+        super().__init__(message)
         self.problem = problem
-        self.action_id = action_id
+
+
+class Verdict(StrEnum):
+    """What a principal signs for. The action names differ, so an approval signature can
+    never be replayed as a rejection, or the other way round."""
+
+    APPROVE = "approve_action"
+    REJECT = "reject_action"
+
+
+def decision_bytes(action_id: uuid.UUID, verdict: Verdict) -> bytes:
+    """What a principal signs to approve or reject one request. Naming the id binds it.
+
+    No nonce is needed: a request is decided only once, so a replayed signature finds it
+    no longer pending.
+    """
+    return canonical_json({"action": str(verdict), "action_id": str(action_id)})
+
+
+def sign_decision(action_id: uuid.UUID, verdict: Verdict, principal_private_key: str) -> str:
+    """Sign a decision. Runs wherever the principal's private key lives, never the gateway."""
+    return sign(principal_private_key, decision_bytes(action_id, verdict))
+
+
+def check_decision_signature(
+    session: Session, action_id: uuid.UUID, verdict: Verdict, signature: str
+) -> uuid.UUID:
+    """Return the principal's id if `signature` is theirs for this decision, else raise.
+
+    The principal is the one who granted the request's delegation; nobody else's
+    signature counts, not even another principal's.
+    """
+    action = session.get(ActionRequest, action_id)
+    if action is None:
+        raise ApprovalError(Problem.NOT_FOUND, f"no action request {action_id}")
+    delegation = session.get(Delegation, action.delegation_id) if action.delegation_id else None
+    principal = session.get(Principal, delegation.principal_id) if delegation else None
+    message = decision_bytes(action_id, verdict)
+    if principal is None or not verify(principal.public_key, message, signature):
+        raise ApprovalError(Problem.BAD_SIGNATURE, f"{verdict} not signed by the principal")
+    return principal.id
 
 
 @dataclass(frozen=True)
@@ -77,7 +123,7 @@ def approve(
     # can be taken in the same order as `POST /actions/pay`: delegation first.
     found = session.get(ActionRequest, action_id)
     if found is None:
-        raise ApprovalError(Problem.NOT_FOUND, action_id)
+        raise ApprovalError(Problem.NOT_FOUND, f"no action request {action_id}")
     delegation = None
     if found.delegation_id is not None:
         delegation = spending.lock_delegation(session, found.delegation_id, found.agent_id)
@@ -142,7 +188,9 @@ def expire_pending(
     ]
 
 
-def pending(session: Session, *, agent_id: uuid.UUID | None = None) -> list[ActionRequest]:
+def pending(
+    session: Session, *, agent_id: uuid.UUID | None = None, limit: int | None = None
+) -> list[ActionRequest]:
     """Requests waiting for a decision, oldest first (index: ix_action_requests_pending).
 
     Includes expired ones the sweep has not reached yet; `expires_at` tells them apart.
@@ -150,7 +198,7 @@ def pending(session: Session, *, agent_id: uuid.UUID | None = None) -> list[Acti
     query = select(ActionRequest).where(ActionRequest.status == "pending_approval")
     if agent_id is not None:
         query = query.where(ActionRequest.agent_id == agent_id)
-    return list(session.scalars(query.order_by(ActionRequest.created_at)))
+    return list(session.scalars(query.order_by(ActionRequest.created_at).limit(limit)))
 
 
 def approve_and_pay(
@@ -183,9 +231,12 @@ def _lock_pending(session: Session, action_id: uuid.UUID) -> ActionRequest:
         .execution_options(populate_existing=True)
     )
     if action is None:
-        raise ApprovalError(Problem.NOT_FOUND, action_id)
+        raise ApprovalError(Problem.NOT_FOUND, f"no action request {action_id}")
     if action.status != "pending_approval":
-        raise ApprovalError(Problem.NOT_PENDING, action_id)
+        raise ApprovalError(
+            Problem.NOT_PENDING,
+            f"action request {action_id} is {action.status}, not pending approval",
+        )
     return action
 
 

@@ -5,12 +5,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
 from agentguard import __version__
+from agentguard.approvals.service import ApprovalError
+from agentguard.approvals.service import Problem as ApprovalProblem
 from agentguard.delegation.service import DelegationError, Problem
-from agentguard.gateway import actions, audit, delegations
+from agentguard.gateway import actions, approvals, audit, delegations
 
 app = FastAPI(title="AgentGuard Gateway", version=__version__)
 app.include_router(delegations.router)
 app.include_router(actions.router)
+app.include_router(approvals.router)
 app.include_router(audit.router)
 
 # HTTP status for each Problem; anything not listed is a 422 (the request made no sense).
@@ -26,6 +29,21 @@ _STATUS_FOR_PROBLEM = {
 def delegation_error(request: Request, exc: DelegationError) -> JSONResponse:
     return JSONResponse(
         status_code=_STATUS_FOR_PROBLEM.get(exc.problem, status.HTTP_422_UNPROCESSABLE_CONTENT),
+        content={"problem": exc.problem, "detail": str(exc)},
+    )
+
+
+_STATUS_FOR_APPROVAL_PROBLEM = {
+    ApprovalProblem.NOT_FOUND: status.HTTP_404_NOT_FOUND,
+    ApprovalProblem.NOT_PENDING: status.HTTP_409_CONFLICT,
+    ApprovalProblem.BAD_SIGNATURE: status.HTTP_403_FORBIDDEN,
+}
+
+
+@app.exception_handler(ApprovalError)
+def approval_error(request: Request, exc: ApprovalError) -> JSONResponse:
+    return JSONResponse(
+        status_code=_STATUS_FOR_APPROVAL_PROBLEM[exc.problem],
         content={"problem": exc.problem, "detail": str(exc)},
     )
 

@@ -8,7 +8,6 @@ Every request that gets this far is recorded, whatever the decision, both as a r
 
 import datetime as dt
 import uuid
-from functools import lru_cache
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -17,22 +16,18 @@ from sqlalchemy.orm import Session
 
 from agentguard import spending
 from agentguard.audit import events
-from agentguard.config import get_settings
+from agentguard.config import Settings, get_settings
 from agentguard.core.policy import Decision, PaymentRequest, Reason
 from agentguard.db.models import ActionRequest, Agent
 from agentguard.db.session import get_session
 from agentguard.delegation.schema import MAX_MINOR_UNITS, Merchant
 from agentguard.gateway.agent_auth import AgentRequestDep, utc_now
 from agentguard.payments.base import PaymentAdapter
-from agentguard.payments.mock import MockPaymentAdapter
+from agentguard.payments.default import get_payment_adapter
 
 router = APIRouter(prefix="/actions", tags=["actions"])
 
-
-@lru_cache
-def get_payment_adapter() -> PaymentAdapter:
-    """The adapter the gateway pays through. The mock until a real one is configured."""
-    return MockPaymentAdapter()
+__all__ = ["get_payment_adapter", "router"]  # get_payment_adapter: re-exported for tests
 
 
 class PayRequest(BaseModel):
@@ -66,6 +61,7 @@ def pay(
     session: Annotated[Session, Depends(get_session)],
     adapter: Annotated[PaymentAdapter, Depends(get_payment_adapter)],
     now: Annotated[dt.datetime, Depends(utc_now)],
+    settings: Annotated[Settings, Depends(get_settings)],
     response: Response,
 ) -> PayResponse:
     """Decide one payment and, if it is allowed, make it.
@@ -79,7 +75,7 @@ def pay(
         errors = exc.errors(include_url=False, include_context=False, include_input=False)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, errors) from None
 
-    action, decision = _decide_and_record(session, request.agent, body, now)
+    action, decision = _decide_and_record(session, request.agent, body, now, settings.approval_ttl)
     # Committing releases the delegation lock. An allowed request already counts toward
     # the cap, so a parallel request sees it even while this payment is in flight.
     session.commit()
@@ -110,7 +106,11 @@ def pay(
 
 
 def _decide_and_record(
-    session: Session, agent: Agent, body: PayRequest, now: dt.datetime
+    session: Session,
+    agent: Agent,
+    body: PayRequest,
+    now: dt.datetime,
+    approval_ttl: dt.timedelta,
 ) -> tuple[ActionRequest, Decision]:
     delegation = spending.lock_delegation(session, body.delegation_id, agent.id)
     decision = spending.check(
@@ -119,7 +119,7 @@ def _decide_and_record(
         agent,
         PaymentRequest(body.merchant, body.amount_minor, body.currency, body.purpose),
         now=now,
-        approval_ttl=get_settings().approval_ttl,
+        approval_ttl=approval_ttl,
     )
 
     if decision.allowed:
