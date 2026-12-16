@@ -55,6 +55,7 @@ module = [
     "agentguard.payments.*",
     "agentguard.audit.*",
     "agentguard.approvals.*",
+    "agentguard.monitor.*",
     "agentguard.spending",
 ]
 strict = true

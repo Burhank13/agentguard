@@ -6,6 +6,8 @@ from functools import lru_cache
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from agentguard.monitor.rules import Thresholds
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -23,9 +25,28 @@ class Settings(BaseSettings):
     # gateway rejects it (reason EXPIRED) and it stops reserving part of the cap.
     approval_ttl_seconds: int = Field(default=900, gt=0, le=7 * 24 * 3600)
 
+    # Monitor rules (see agentguard.monitor.rules). Windows are in seconds.
+    monitor_velocity_max_requests: int = Field(default=20, gt=0)
+    monitor_velocity_window_seconds: int = Field(default=300, gt=0)
+    monitor_spike_percent_of_cap: int = Field(default=50, gt=0, le=100)
+    monitor_spike_window_seconds: int = Field(default=600, gt=0)
+    monitor_denials_min: int = Field(default=5, gt=0)
+    monitor_denials_window_seconds: int = Field(default=600, gt=0)
+
     @property
     def approval_ttl(self) -> dt.timedelta:
         return dt.timedelta(seconds=self.approval_ttl_seconds)
+
+    @property
+    def monitor_thresholds(self) -> Thresholds:
+        return Thresholds(
+            velocity_max_requests=self.monitor_velocity_max_requests,
+            velocity_window=dt.timedelta(seconds=self.monitor_velocity_window_seconds),
+            spike_percent_of_cap=self.monitor_spike_percent_of_cap,
+            spike_window=dt.timedelta(seconds=self.monitor_spike_window_seconds),
+            denials_min=self.monitor_denials_min,
+            denials_window=dt.timedelta(seconds=self.monitor_denials_window_seconds),
+        )
 
 
 @lru_cache
