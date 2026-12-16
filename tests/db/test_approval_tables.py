@@ -195,14 +195,28 @@ def test_alert_constraints(
 
 def test_app_login_can_freeze_and_unfreeze(app_session: Session) -> None:
     agent_id = make_delegation(app_session).agent_id
-    for status in ("frozen", "active"):
+    for status, frozen_at in (("frozen", "2026-12-16T10:00:00Z"), ("active", None)):
         app_session.execute(
-            text("UPDATE agents SET status = :status WHERE id = :id"),
-            {"status": status, "id": agent_id},
+            text("UPDATE agents SET status = :status, frozen_at = :at WHERE id = :id"),
+            {"status": status, "at": frozen_at, "id": agent_id},
         )
         agent = app_session.get(Agent, agent_id, populate_existing=True)
         assert agent is not None
         assert agent.status == status
+        assert (agent.frozen_at is None) == (frozen_at is None)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE agents SET status = 'frozen' WHERE id = :id",  # frozen, but since when?
+        "UPDATE agents SET frozen_at = now() WHERE id = :id",  # a time, but not frozen
+    ],
+)
+def test_frozen_at_is_set_exactly_while_frozen(app_session: Session, statement: str) -> None:
+    agent_id = make_delegation(app_session).agent_id
+    with pytest.raises(IntegrityError, match="ck_agents_frozen_at_when_frozen"):
+        app_session.execute(text(statement), {"id": agent_id})
 
 
 def test_agent_status_is_still_checked(app_session: Session) -> None:

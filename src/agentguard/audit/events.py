@@ -15,6 +15,7 @@ Actors say who caused the event:
 - `gateway`         the gateway itself, e.g. the outcome of a payment it made
 """
 
+import datetime as dt
 import hashlib
 import uuid
 from enum import StrEnum
@@ -40,6 +41,8 @@ GATEWAY = "gateway"
 class EventType(StrEnum):
     PRINCIPAL_REGISTERED = "principal.registered"
     AGENT_REGISTERED = "agent.registered"
+    AGENT_FROZEN = "agent.frozen"
+    AGENT_UNFROZEN = "agent.unfrozen"
     DELEGATION_ISSUED = "delegation.issued"
     DELEGATION_REVOKED = "delegation.revoked"
     ACTION_DECIDED = "action.decided"
@@ -77,6 +80,44 @@ def agent_registered(session: Session, agent: Agent, *, actor: str) -> AuditLogE
             "principal_id": str(agent.principal_id),
             "name": agent.name,
             "public_key": agent.public_key,
+        },
+    )
+
+
+def agent_frozen(session: Session, agent: Agent, *, reason: str, actor: str) -> AuditLogEntry:
+    if agent.status != "frozen" or agent.frozen_at is None:
+        raise ValueError(f"agent {agent.id} is not frozen")
+    return append(
+        session,
+        EventType.AGENT_FROZEN,
+        actor,
+        {
+            "agent_id": str(agent.id),
+            "reason": reason,
+            "frozen_at": format_timestamp(agent.frozen_at),
+        },
+    )
+
+
+def agent_unfrozen(
+    session: Session,
+    agent: Agent,
+    *,
+    lifted: dt.datetime,
+    unfrozen_at: dt.datetime,
+    actor: str,
+) -> AuditLogEntry:
+    """`lifted` is the `frozen_at` of the freeze that just ended."""
+    if agent.status != "active":
+        raise ValueError(f"agent {agent.id} is not active")
+    return append(
+        session,
+        EventType.AGENT_UNFROZEN,
+        actor,
+        {
+            "agent_id": str(agent.id),
+            "frozen_at": format_timestamp(lifted),
+            "unfrozen_at": format_timestamp(unfrozen_at),
         },
     )
 

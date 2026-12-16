@@ -18,6 +18,7 @@ from agentguard.core.crypto import generate_keypair
 from agentguard.core.hashchain import BreakReason
 from agentguard.db.models import ActionRequest, Principal
 from agentguard.delegation.service import revoke
+from agentguard.monitor.breaker import freeze, unfreeze
 from tests.audit_world import World, build_world, record_payment, record_pending, register
 from tests.conftest import audit_events
 
@@ -179,6 +180,67 @@ def test_swapped_principal_key_is_reported(db_session: Session, world: World) ->
         FindingKind.KEY_CHANGED,
         f"principal:{world.principal.id}",
     )
+
+
+FROZE_AT = dt.datetime(2026, 12, 16, 9, 0, tzinfo=dt.UTC)
+
+
+def test_frozen_and_unfrozen_agents_verify_clean(db_session: Session, world: World) -> None:
+    freeze(db_session, world.agent.id, reason="velocity", actor=events.GATEWAY, now=FROZE_AT)
+    assert verify_log(db_session).ok
+    unfreeze(db_session, world.agent.id, actor=events.OPERATOR, now=FROZE_AT)
+    assert verify_log(db_session).ok
+    later = FROZE_AT + dt.timedelta(hours=1)
+    freeze(db_session, world.agent.id, reason="velocity", actor=events.GATEWAY, now=later)
+    assert verify_log(db_session).ok  # the latest event (the second freeze) wins
+
+
+def test_silently_lifted_freeze_is_reported(db_session: Session, world: World) -> None:
+    """The quiet way out for a compromised agent: someone sets it active without the log."""
+    freeze(db_session, world.agent.id, reason="velocity", actor=events.GATEWAY, now=FROZE_AT)
+    tamper(
+        db_session,
+        "UPDATE agents SET status = 'active', frozen_at = NULL WHERE id = :id",
+        id=world.agent.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.subject) == (FindingKind.ROW_CHANGED, f"agent:{world.agent.id}")
+    assert finding.detail == "differs from log: status, frozen_at"
+    assert finding.seq == seq_of(db_session, "agent.frozen")
+
+
+def test_unlogged_freeze_is_reported(db_session: Session, world: World) -> None:
+    tamper(
+        db_session,
+        "UPDATE agents SET status = 'frozen', frozen_at = now() WHERE id = :id",
+        id=world.agent.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.detail) == (FindingKind.NOT_LOGGED, "freeze has no event")
+
+
+def test_refreeze_after_a_logged_unfreeze_is_reported(db_session: Session, world: World) -> None:
+    freeze(db_session, world.agent.id, reason="velocity", actor=events.GATEWAY, now=FROZE_AT)
+    unfreeze(db_session, world.agent.id, actor=events.OPERATOR, now=FROZE_AT)
+    tamper(
+        db_session,
+        "UPDATE agents SET status = 'frozen', frozen_at = now() WHERE id = :id",
+        id=world.agent.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert finding.kind is FindingKind.ROW_CHANGED
+    assert finding.seq == seq_of(db_session, "agent.unfrozen")
+
+
+def test_moved_frozen_at_is_reported(db_session: Session, world: World) -> None:
+    """Moving frozen_at would make an old unfreeze signature fit the current freeze."""
+    freeze(db_session, world.agent.id, reason="velocity", actor=events.GATEWAY, now=FROZE_AT)
+    tamper(
+        db_session,
+        "UPDATE agents SET frozen_at = frozen_at - interval '1 hour' WHERE id = :id",
+        id=world.agent.id,
+    )
+    assert only_finding(verify_log(db_session)).detail == "differs from log: frozen_at"
 
 
 def test_undone_revocation_is_reported(db_session: Session, world: World) -> None:

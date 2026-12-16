@@ -8,9 +8,12 @@ from agentguard import __version__
 from agentguard.approvals.service import ApprovalError
 from agentguard.approvals.service import Problem as ApprovalProblem
 from agentguard.delegation.service import DelegationError, Problem
-from agentguard.gateway import actions, approvals, audit, delegations
+from agentguard.gateway import actions, agents, approvals, audit, delegations
+from agentguard.monitor.breaker import BreakerError
+from agentguard.monitor.breaker import Problem as BreakerProblem
 
 app = FastAPI(title="AgentGuard Gateway", version=__version__)
+app.include_router(agents.router)
 app.include_router(delegations.router)
 app.include_router(actions.router)
 app.include_router(approvals.router)
@@ -44,6 +47,21 @@ _STATUS_FOR_APPROVAL_PROBLEM = {
 def approval_error(request: Request, exc: ApprovalError) -> JSONResponse:
     return JSONResponse(
         status_code=_STATUS_FOR_APPROVAL_PROBLEM[exc.problem],
+        content={"problem": exc.problem, "detail": str(exc)},
+    )
+
+
+_STATUS_FOR_BREAKER_PROBLEM = {
+    BreakerProblem.NOT_FOUND: status.HTTP_404_NOT_FOUND,
+    BreakerProblem.NOT_FROZEN: status.HTTP_409_CONFLICT,
+    BreakerProblem.BAD_SIGNATURE: status.HTTP_403_FORBIDDEN,
+}
+
+
+@app.exception_handler(BreakerError)
+def breaker_error(request: Request, exc: BreakerError) -> JSONResponse:
+    return JSONResponse(
+        status_code=_STATUS_FOR_BREAKER_PROBLEM[exc.problem],
         content={"problem": exc.problem, "detail": str(exc)},
     )
 

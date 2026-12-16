@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from agentguard.approvals.service import (
@@ -26,6 +25,7 @@ from agentguard.approvals.service import (
 )
 from agentguard.db.models import ActionRequest, Approval, Delegation
 from agentguard.delegation.service import revoke
+from agentguard.monitor.breaker import freeze
 from agentguard.payments.mock import MockPaymentAdapter
 from agentguard.spending import PaymentOutcomeUnknown
 from tests.conftest import audit_events
@@ -183,9 +183,7 @@ def test_frozen_agent_is_rejected(
     client: TestClient, world: World, clock: Clock, app_session: Session
 ) -> None:
     action_id = ask(client, world, clock)
-    app_session.execute(
-        text("UPDATE agents SET status = 'frozen' WHERE id = :id"), {"id": world.agent.id}
-    )
+    freeze(app_session, world.agent.id, reason="velocity", actor="gateway", now=NOW)
     assert rejected_because(decide(app_session, action_id)) == ("rejected", HUMAN, "AGENT_FROZEN")
 
 

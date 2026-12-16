@@ -53,6 +53,7 @@ class World:
             principal_id=principal.id, name="booker", public_key=self.agent_keys.public_key
         )
         self.agent.status = agent_status
+        self.agent.frozen_at = NOW if agent_status == "frozen" else None
         session.add(self.agent)
         session.flush()
         self.delegation = self.grant()

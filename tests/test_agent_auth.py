@@ -62,6 +62,7 @@ def make_agent(session: Session, status: str = "active") -> tuple[Agent, KeyPair
     session.flush()
     agent = Agent(principal_id=principal.id, name="booker", public_key=keys.public_key)
     agent.status = status
+    agent.frozen_at = NOW if status == "frozen" else None
     session.add(agent)
     session.flush()
     return agent, keys

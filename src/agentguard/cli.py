@@ -56,6 +56,7 @@ from agentguard.delegation.service import (
     sign_delegation,
     verify_delegation,
 )
+from agentguard.monitor.breaker import BreakerError, unfreeze
 from agentguard.payments.default import get_payment_adapter
 from agentguard.spending import PaymentOutcomeUnknown
 
@@ -189,6 +190,28 @@ def agent_pay(
         typer.echo(f"reference:  {decision['payment_reference']}")
     if decision["status"] != "executed":
         raise typer.Exit(code=2)
+
+
+@agent_app.command("show")
+def agent_show(agent_id: uuid.UUID) -> None:
+    """Print an agent's status, and since when it is frozen if it is."""
+    with _transaction() as session:
+        agent = session.get(Agent, agent_id)
+        if agent is None:
+            _fail(f"no agent with id {agent_id}")
+    typer.echo(f"agent id:  {agent.id}")
+    typer.echo(f"principal: {agent.principal_id}")
+    typer.echo(f"status:    {agent.status}")
+    if agent.frozen_at is not None:
+        typer.echo(f"frozen at: {format_timestamp(agent.frozen_at)}")
+
+
+@agent_app.command("unfreeze")
+def agent_unfreeze(agent_id: uuid.UUID) -> None:
+    """Lift an agent's freeze, as the operator. Check why it was frozen first."""
+    with _transaction() as session:
+        unfreeze(session, agent_id, actor=events.CLI, now=_now())
+    typer.echo(f"unfrozen: {agent_id}")
 
 
 @delegation_app.command("issue")
@@ -406,7 +429,7 @@ def _print_report(report: AuditReport) -> None:
 
 
 def _now() -> dt.datetime:
-    """The clock for approval deadlines. A function, so tests can pin it."""
+    """The clock for approval deadlines and unfreezing. A function, so tests can pin it."""
     return dt.datetime.now(dt.UTC)
 
 
@@ -421,7 +444,7 @@ def _session() -> Iterator[Session]:
     try:
         with get_session_factory()() as session:
             yield session
-    except (DelegationError, ApprovalError) as exc:
+    except (DelegationError, ApprovalError, BreakerError) as exc:
         _fail(str(exc))
     except IntegrityError:
         _fail("that public key is already registered")

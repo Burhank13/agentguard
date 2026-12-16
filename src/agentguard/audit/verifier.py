@@ -6,7 +6,8 @@ Two questions:
    (`core.hashchain.verify_chain`). The first broken seq is reported, with the reason.
 2. Does the database still say what the log says? Each principal, agent, delegation,
    payment request and approval decision is compared with the events that recorded it.
-   A public key that differs from its registration, a delegation whose payload changed or
+   A public key that differs from its registration, an agent unfrozen without an event,
+   a delegation whose payload changed or
    whose revocation was undone, a payment whose amount or outcome changed, an approval
    whose decider changed, a row with no event, an event with no row: each is reported as
    a finding.
@@ -105,6 +106,8 @@ class _Events:
 _SUBJECT_FIELD = {
     EventType.PRINCIPAL_REGISTERED: "principal_id",
     EventType.AGENT_REGISTERED: "agent_id",
+    EventType.AGENT_FROZEN: "agent_id",
+    EventType.AGENT_UNFROZEN: "agent_id",
     EventType.DELEGATION_ISSUED: "delegation_id",
     EventType.DELEGATION_REVOKED: "delegation_id",
     EventType.ACTION_DECIDED: "action_id",
@@ -185,7 +188,37 @@ def _check_agents(session: Session, events: _Events) -> Iterator[Finding]:
         )
         if changed:
             yield Finding(FindingKind.ROW_CHANGED, subject, logged.seq, changed)
-    yield from _missing(events, EventType.AGENT_REGISTERED, "agent")
+        yield from _check_freeze(agent, events)
+    for event_type in (
+        EventType.AGENT_REGISTERED,
+        EventType.AGENT_FROZEN,
+        EventType.AGENT_UNFROZEN,
+    ):
+        yield from _missing(events, event_type, "agent")
+
+
+def _check_freeze(agent: Agent, events: _Events) -> Iterator[Finding]:
+    """The agent's status against its latest freeze or unfreeze (by seq), if any."""
+    subject = f"agent:{agent.id}"
+    logged = [
+        (event.seq, event_type, event)
+        for event_type in (EventType.AGENT_FROZEN, EventType.AGENT_UNFROZEN)
+        if (event := events.pop(event_type, str(agent.id))) is not None
+    ]
+    current = {
+        "status": agent.status,
+        "frozen_at": format_timestamp(agent.frozen_at) if agent.frozen_at else None,
+    }
+    if not logged:
+        if agent.status != "active" or agent.frozen_at is not None:
+            yield Finding(FindingKind.NOT_LOGGED, subject, None, "freeze has no event")
+        return
+    seq, event_type, latest = max(logged, key=lambda item: item[0])
+    expected: dict[str, Any] = {"status": "active", "frozen_at": None}
+    if event_type is EventType.AGENT_FROZEN:
+        expected = {"status": "frozen", "frozen_at": latest.payload["frozen_at"]}
+    if changed := _differences(expected, current):
+        yield Finding(FindingKind.ROW_CHANGED, subject, seq, changed)
 
 
 def _check_delegations(session: Session, events: _Events) -> Iterator[Finding]:

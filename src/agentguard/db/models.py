@@ -79,6 +79,9 @@ class Agent(Base):
     __tablename__ = "agents"
     __table_args__ = (
         CheckConstraint("status IN ('active', 'frozen')", name="status"),
+        CheckConstraint(
+            "(status = 'frozen') = (frozen_at IS NOT NULL)", name="frozen_at_when_frozen"
+        ),
         # Lets delegations reference (agent, principal) together; see Delegation below.
         UniqueConstraint("id", "principal_id", name="uq_agents_id_principal_id"),
     )
@@ -88,6 +91,8 @@ class Agent(Base):
     name: Mapped[str] = mapped_column(String(200))
     public_key: Mapped[str] = mapped_column(String(PUBLIC_KEY_LENGTH), unique=True)
     status: Mapped[str] = mapped_column(String(10), default="active", server_default="active")
+    # When the current freeze began; set exactly while frozen. See monitor.breaker.
+    frozen_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[dt.datetime] = _created_at()
 
 
