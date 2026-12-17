@@ -27,6 +27,7 @@ from agentguard.core.hashchain import format_timestamp
 from agentguard.db.models import (
     ActionRequest,
     Agent,
+    Alert,
     Approval,
     AuditLogEntry,
     Delegation,
@@ -43,6 +44,7 @@ class EventType(StrEnum):
     AGENT_REGISTERED = "agent.registered"
     AGENT_FROZEN = "agent.frozen"
     AGENT_UNFROZEN = "agent.unfrozen"
+    ALERT_RAISED = "alert.raised"
     DELEGATION_ISSUED = "delegation.issued"
     DELEGATION_REVOKED = "delegation.revoked"
     ACTION_DECIDED = "action.decided"
@@ -118,6 +120,23 @@ def agent_unfrozen(
             "agent_id": str(agent.id),
             "frozen_at": format_timestamp(lifted),
             "unfrozen_at": format_timestamp(unfrozen_at),
+        },
+    )
+
+
+def alert_raised(session: Session, alert: Alert) -> AuditLogEntry:
+    """Something the monitor flagged. Details hold ids, counts and merchants, never people."""
+    return append(
+        session,
+        EventType.ALERT_RAISED,
+        GATEWAY,
+        {
+            "alert_id": str(alert.id),
+            "agent_id": str(alert.agent_id),
+            "rule": alert.rule,
+            "severity": alert.severity,
+            "details": alert.details,
+            "created_at": format_timestamp(alert.created_at),
         },
     )
 

@@ -28,6 +28,7 @@ from agentguard.core.hashchain import verify_chain
 from agentguard.db.models import (
     ActionRequest,
     Agent,
+    Alert,
     AuditLogEntry,
     Delegation,
     Nonce,
@@ -130,6 +131,7 @@ def make_world(engine: Engine) -> Iterator[Callable[..., LiveWorld]]:
     with Session(engine) as session, session.begin():
         for world in made:
             agent_id = world.agent.id
+            session.execute(delete(Alert).where(Alert.agent_id == agent_id))
             session.execute(delete(ActionRequest).where(ActionRequest.agent_id == agent_id))
             session.execute(delete(Nonce).where(Nonce.agent_id == agent_id))
             session.execute(delete(Delegation).where(Delegation.agent_id == agent_id))
@@ -182,7 +184,9 @@ def pay_in_parallel(gateway_url: str, world: LiveWorld, amounts: list[int]) -> l
     ("amounts", "executed"),
     [
         ([6_000, 6_000], 1),  # together over the 100.00 cap: only one gets through
-        ([3_000] * 8, 3),  # 3 x 30.00 fit; the other five would take it over
+        # 3 x 30.00 fit; the other four would take it over. (Five denials would be the
+        # monitor's repeated-denials threshold, and it would freeze the agent mid-burst.)
+        ([3_000] * 7, 3),
     ],
 )
 def test_parallel_requests_cannot_both_slip_under_the_cap(

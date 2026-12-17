@@ -11,6 +11,7 @@ sending it to the gateway over HTTP. It never touches the database or any paymen
 import datetime as dt
 import json
 import os
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -57,6 +58,7 @@ from agentguard.delegation.service import (
     verify_delegation,
 )
 from agentguard.monitor.breaker import BreakerError, unfreeze
+from agentguard.monitor.runner import PassResult, run_pass
 from agentguard.payments.default import get_payment_adapter
 from agentguard.spending import PaymentOutcomeUnknown
 
@@ -79,6 +81,8 @@ approvals_app = typer.Typer(
     help="Decide payments waiting for approval (as the operator).", no_args_is_help=True
 )
 app.add_typer(approvals_app, name="approvals")
+monitor_app = typer.Typer(help="Watch agents for trouble.", no_args_is_help=True)
+app.add_typer(monitor_app, name="monitor")
 
 
 @app.callback()
@@ -375,6 +379,48 @@ def approvals_reject(action_id: uuid.UUID) -> None:
     _print_outcome(outcome)
 
 
+@monitor_app.command("run")
+def monitor_run(
+    every: Annotated[
+        int | None, typer.Option(min=1, help="Repeat every N seconds until Ctrl+C")
+    ] = None,
+) -> None:
+    """Expire stale approvals, then check every recently active agent; freeze on high alerts."""
+    settings = get_settings()
+    try:
+        while True:
+            with _session() as session:
+                result = run_pass(
+                    session,
+                    now=_now(),
+                    thresholds=settings.monitor_thresholds,
+                    approval_ttl=settings.approval_ttl,
+                )
+            _print_pass(result)
+            if every is None:
+                return
+            _sleep(every)
+    except KeyboardInterrupt:
+        typer.echo("stopped")
+
+
+def _print_pass(result: PassResult) -> None:
+    for outcome in result.expired:
+        typer.echo(f"expired: {outcome.action.id}")
+    for agent in result.agents:
+        for alert in agent.raised:
+            subject = alert.details.get("subject") or "-"
+            typer.echo(f"alert:   {agent.agent_id}  {alert.severity:<6} {alert.rule}  {subject}")
+        if agent.froze:
+            typer.echo(f"frozen:  {agent.agent_id}")
+    raised = sum(len(agent.raised) for agent in result.agents)
+    froze = sum(agent.froze for agent in result.agents)
+    typer.echo(
+        f"{_format_time(_now())}  checked {len(result.agents)} agents, raised {raised} alerts, "
+        f"froze {froze}, expired {len(result.expired)} approvals"
+    )
+
+
 def _print_outcome(outcome: Outcome) -> None:
     typer.echo(f"request id: {outcome.action.id}")
     typer.echo(f"status:     {outcome.action.status}")
@@ -431,6 +477,11 @@ def _print_report(report: AuditReport) -> None:
 def _now() -> dt.datetime:
     """The clock for approval deadlines and unfreezing. A function, so tests can pin it."""
     return dt.datetime.now(dt.UTC)
+
+
+def _sleep(seconds: int) -> None:
+    """Between monitor passes. A function, so tests can stop the loop."""
+    time.sleep(seconds)
 
 
 def _fail(message: str) -> NoReturn:

@@ -53,7 +53,7 @@ def freeze(
     """
     if not reason.strip() or len(reason) > MAX_REASON_LENGTH:
         raise ValueError(f"reason must be 1 to {MAX_REASON_LENGTH} characters and not blank")
-    agent = _lock_agent(session, agent_id)
+    agent = lock_agent(session, agent_id)
     if agent.status == "frozen":
         return False
     agent.status = "frozen"
@@ -76,7 +76,7 @@ def unfreeze(
     `frozen_at`, if given, names the freeze to lift (the one a signature was made for):
     if the agent has been unfrozen and frozen again since, that is NOT_FROZEN too.
     """
-    agent = _lock_agent(session, agent_id)
+    agent = lock_agent(session, agent_id)
     lifted = agent.frozen_at
     if agent.status != "frozen" or lifted is None:
         raise BreakerError(Problem.NOT_FROZEN, f"agent {agent_id} is not frozen")
@@ -127,7 +127,8 @@ def check_unfreeze_signature(
     return principal.id, agent.frozen_at
 
 
-def _lock_agent(session: Session, agent_id: uuid.UUID) -> Agent:
+def lock_agent(session: Session, agent_id: uuid.UUID) -> Agent:
+    """Lock the agent row until commit (the monitor runner holds it for a whole run)."""
     agent = session.scalar(
         select(Agent)
         .where(Agent.id == agent_id)

@@ -5,7 +5,7 @@ Two questions:
 1. Is the log intact? Every entry's hashes are recomputed and every link is followed
    (`core.hashchain.verify_chain`). The first broken seq is reported, with the reason.
 2. Does the database still say what the log says? Each principal, agent, delegation,
-   payment request and approval decision is compared with the events that recorded it.
+   payment request, approval decision and alert is compared with the events that recorded it.
    A public key that differs from its registration, an agent unfrozen without an event,
    a delegation whose payload changed or
    whose revocation was undone, a payment whose amount or outcome changed, an approval
@@ -34,6 +34,7 @@ from agentguard.core.hashchain import AuditEntry, ChainResult, format_timestamp,
 from agentguard.db.models import (
     ActionRequest,
     Agent,
+    Alert,
     Approval,
     AuditLogEntry,
     Delegation,
@@ -108,6 +109,7 @@ _SUBJECT_FIELD = {
     EventType.AGENT_REGISTERED: "agent_id",
     EventType.AGENT_FROZEN: "agent_id",
     EventType.AGENT_UNFROZEN: "agent_id",
+    EventType.ALERT_RAISED: "alert_id",
     EventType.DELEGATION_ISSUED: "delegation_id",
     EventType.DELEGATION_REVOKED: "delegation_id",
     EventType.ACTION_DECIDED: "action_id",
@@ -354,12 +356,36 @@ def _check_actions(session: Session, events: _Events) -> Iterator[Finding]:
         yield from _missing(events, event_type, "action")
 
 
+def _check_alerts(session: Session, events: _Events) -> Iterator[Finding]:
+    """A softened alert (severity lowered, details edited) would hide why an agent froze."""
+    for alert in session.scalars(select(Alert)):
+        subject = f"alert:{alert.id}"
+        logged = events.pop(EventType.ALERT_RAISED, str(alert.id))
+        if logged is None:
+            yield Finding(FindingKind.NOT_LOGGED, subject, None, "no alert.raised event")
+            continue
+        changed = _differences(
+            logged.payload,
+            {
+                "agent_id": str(alert.agent_id),
+                "rule": alert.rule,
+                "severity": alert.severity,
+                "details": alert.details,
+                "created_at": format_timestamp(alert.created_at),
+            },
+        )
+        if changed:
+            yield Finding(FindingKind.ROW_CHANGED, subject, logged.seq, changed)
+    yield from _missing(events, EventType.ALERT_RAISED, "alert")
+
+
 _CHECKS: tuple[Callable[[Session, _Events], Iterator[Finding]], ...] = (
     _check_principals,
     _check_agents,
     _check_delegations,
     _check_approvals,  # before _check_actions, which uses up the decision events
     _check_actions,
+    _check_alerts,
 )
 
 

@@ -3,7 +3,8 @@
 The agent only asks. The gateway checks the delegation, adds up what has been spent this
 period, applies the policy, and only then calls the payment adapter, which holds the keys.
 Every request that gets this far is recorded, whatever the decision, both as a row in
-`action_requests` and as audit events: the decision, then the payment outcome.
+`action_requests` and as audit events: the decision, then the payment outcome. Then the
+monitor checks the agent (and may freeze it) before the response goes back.
 """
 
 import datetime as dt
@@ -22,6 +23,7 @@ from agentguard.db.models import ActionRequest, Agent
 from agentguard.db.session import get_session
 from agentguard.delegation.schema import MAX_MINOR_UNITS, Merchant
 from agentguard.gateway.agent_auth import AgentRequestDep, utc_now
+from agentguard.monitor.runner import run_after_request
 from agentguard.payments.base import PaymentAdapter
 from agentguard.payments.default import get_payment_adapter
 
@@ -81,20 +83,25 @@ def pay(
     session.commit()
 
     detail = decision.detail
-    if action.status == "allowed":
-        try:
-            detail = spending.execute(session, adapter, action).detail
-        except spending.PaymentOutcomeUnknown:
-            raise HTTPException(
-                status.HTTP_502_BAD_GATEWAY,
-                {
-                    "id": str(action.id),
-                    "status": action.status,
-                    "detail": "payment outcome unknown",
-                },
-            ) from None
-    elif action.status == "pending_approval":
-        response.status_code = status.HTTP_202_ACCEPTED
+    try:
+        if action.status == "allowed":
+            try:
+                detail = spending.execute(session, adapter, action).detail
+            except spending.PaymentOutcomeUnknown:
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    {
+                        "id": str(action.id),
+                        "status": action.status,
+                        "detail": "payment outcome unknown",
+                    },
+                ) from None
+        elif action.status == "pending_approval":
+            response.status_code = status.HTTP_202_ACCEPTED
+    finally:
+        # Whatever happened, the monitor looks at the agent before the agent hears back,
+        # so if this request tipped it over, its next one is already denied.
+        run_after_request(session, action.agent_id, now=now, thresholds=settings.monitor_thresholds)
 
     return PayResponse(
         id=action.id,

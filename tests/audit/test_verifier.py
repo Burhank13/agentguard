@@ -19,6 +19,8 @@ from agentguard.core.hashchain import BreakReason
 from agentguard.db.models import ActionRequest, Principal
 from agentguard.delegation.service import revoke
 from agentguard.monitor.breaker import freeze, unfreeze
+from agentguard.monitor.rules import Thresholds
+from agentguard.monitor.runner import check_agent
 from tests.audit_world import World, build_world, record_payment, record_pending, register
 from tests.conftest import audit_events
 
@@ -241,6 +243,56 @@ def test_moved_frozen_at_is_reported(db_session: Session, world: World) -> None:
         id=world.agent.id,
     )
     assert only_finding(verify_log(db_session)).detail == "differs from log: frozen_at"
+
+
+def raise_an_alert(session: Session, world: World) -> str:
+    """The monitor notes the world's first payment: a new merchant. Returns the alert id."""
+    now = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
+    result = check_agent(session, world.agent.id, now=now, thresholds=Thresholds())
+    [alert] = result.raised
+    return str(alert.id)
+
+
+def test_alerts_verify_clean(db_session: Session, world: World) -> None:
+    raise_an_alert(db_session, world)
+    assert verify_log(db_session).ok
+
+
+@pytest.mark.parametrize(
+    ("change", "fields"),
+    [
+        ("severity = 'medium'", "severity"),
+        ('details = details || \'{"merchant": "other.example"}\'', "details"),
+        ("created_at = created_at - interval '1 day'", "created_at"),
+    ],
+)
+def test_softened_alert_is_reported(
+    db_session: Session, world: World, change: str, fields: str
+) -> None:
+    alert_id = raise_an_alert(db_session, world)
+    statement = f"UPDATE alerts SET {change} WHERE id = :id"  # noqa: S608 (fixed test values)
+    tamper(db_session, statement, id=alert_id)
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.subject) == (FindingKind.ROW_CHANGED, f"alert:{alert_id}")
+    assert finding.detail == f"differs from log: {fields}"
+
+
+def test_deleted_alert_is_reported(db_session: Session, world: World) -> None:
+    alert_id = raise_an_alert(db_session, world)
+    tamper(db_session, "DELETE FROM alerts WHERE id = :id", id=alert_id)
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.subject) == (FindingKind.ROW_MISSING, f"alert:{alert_id}")
+
+
+def test_unlogged_alert_is_reported(db_session: Session, world: World) -> None:
+    tamper(
+        db_session,
+        "INSERT INTO alerts (id, agent_id, rule, severity, details) "
+        "VALUES (gen_random_uuid(), :agent, 'velocity', 'high', '{}')",
+        agent=world.agent.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.detail) == (FindingKind.NOT_LOGGED, "no alert.raised event")
 
 
 def test_undone_revocation_is_reported(db_session: Session, world: World) -> None:
