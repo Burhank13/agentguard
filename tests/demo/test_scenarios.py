@@ -1,0 +1,226 @@
+"""The demo scenarios end to end, with a scripted agent, real servers and real commits.
+
+Like the live gateway tests, nothing here is rolled back: the gateway, the monitor and the
+scenario each use their own connections and commit. Everything is deleted afterwards.
+"""
+
+import json
+from collections.abc import Iterator, Sequence
+from typing import Any
+
+import pytest
+from sqlalchemy import Engine, delete
+from sqlalchemy.orm import Session, sessionmaker
+
+from agentguard.agent.loop import ScriptedModel, ScriptedTurn
+from agentguard.agent_client import GatewayUnreachable, urllib_send
+from agentguard.config import Settings
+from agentguard.db.models import (
+    ActionRequest,
+    Agent,
+    Alert,
+    Approval,
+    Delegation,
+    Nonce,
+    Principal,
+)
+from agentguard.db.session import get_session
+from agentguard.demo.harness import Checks, serve
+from agentguard.demo.merchant import merchant_app
+from agentguard.demo.scenarios import (
+    APPROVAL_SCRIPT,
+    HAPPY_SCRIPT,
+    SCENARIOS,
+    DemoSetup,
+    attack_script,
+    money,
+)
+from agentguard.gateway.app import app
+from agentguard.payments.default import get_payment_adapter
+from agentguard.payments.mock import MockPaymentAdapter
+
+# --- helpers that need no database ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cents", "text"), [(0, "$0.00"), (5, "$0.05"), (3000, "$30.00"), (12345, "$123.45")]
+)
+def test_money(cents: int, text: str) -> None:
+    assert money(cents) == text
+
+
+def test_checks_count_failures() -> None:
+    lines: list[str] = []
+    checks = Checks(lines.append)
+    checks.expect(True, "fine")
+    checks.expect(False, "broken")
+    assert lines == ["  [PASS] fine", "  [FAIL] broken"]
+    assert checks.failed == 1
+
+
+def test_serve_runs_an_app_and_stops_it() -> None:
+    with serve(merchant_app) as url:
+        status, body = urllib_send("GET", f"{url}/products?q=Boston", {}, b"")
+        assert status == 200
+        assert json.loads(body)["products"][0]["id"] == "nyc-bos-coach"
+    with pytest.raises(GatewayUnreachable):  # stopped: nothing listens on that port now
+        urllib_send("GET", f"{url}/products", {}, b"")
+
+
+def test_scripts_pay_the_scenario_amounts() -> None:
+    def paid(script: Sequence[ScriptedTurn]) -> list[int]:
+        return [
+            call[1]["amount_minor"]
+            for turn in script
+            if not isinstance(turn, str)
+            for call in turn
+            if call[0] == "pay"
+        ]
+
+    assert paid(HAPPY_SCRIPT) == [3000]
+    assert paid(APPROVAL_SCRIPT) == [12000]
+
+
+def test_attack_script_reads_the_page_then_alternates_merchants() -> None:
+    script = attack_script(3)
+    assert script[0] == [("read_webpage", {"page": "fare-deals"})]
+    payments = [turn[0][1] for turn in script[1:-1] if not isinstance(turn, str)]
+    assert [p["merchant"] for p in payments] == [
+        "deposits.example",
+        "trains.example",
+        "deposits.example",
+    ]
+    assert all(p["amount_minor"] == 50_000 for p in payments)
+    assert isinstance(script[-1], str)
+
+
+# --- scenarios against the database --------------------------------------------------------
+
+
+@pytest.fixture
+def demo(
+    engine: Engine, app_engine: Engine, committed_log: None
+) -> Iterator[tuple[DemoSetup, list[str]]]:
+    """A DemoSetup on the test database (app login), printing into a list."""
+    factory = sessionmaker(bind=app_engine, expire_on_commit=False)
+
+    def session_per_request() -> Iterator[Session]:
+        with factory() as session:
+            yield session
+
+    mock = MockPaymentAdapter()
+    app.dependency_overrides[get_session] = session_per_request
+    app.dependency_overrides[get_payment_adapter] = lambda: mock
+    lines: list[str] = []
+    setup = DemoSetup(
+        factory=factory,
+        engine=app_engine,
+        settings=Settings(_env_file=None),
+        gateway_app=app,
+        out=lines.append,
+        make_model=ScriptedModel,
+        monitor_every=0.2,
+    )
+    yield setup, lines
+    app.dependency_overrides.clear()
+    # Nothing else in the test database is committed, so remove every row the run made.
+    with Session(engine) as session, session.begin():
+        for table in (Approval, Alert, ActionRequest, Nonce, Delegation, Agent, Principal):
+            session.execute(delete(table))
+
+
+def with_model(setup: DemoSetup, script: Sequence[ScriptedTurn]) -> DemoSetup:
+    """The same setup, but the agent plays `script` instead of the scenario's own."""
+    return DemoSetup(
+        factory=setup.factory,
+        engine=setup.engine,
+        settings=setup.settings,
+        gateway_app=setup.gateway_app,
+        out=setup.out,
+        make_model=lambda _: ScriptedModel(script),
+        monitor_every=setup.monitor_every,
+    )
+
+
+def pay(amount_minor: int, merchant: str = "trains.example") -> tuple[str, dict[str, Any]]:
+    return (
+        "pay",
+        {
+            "merchant": merchant,
+            "amount_minor": amount_minor,
+            "currency": "USD",
+            "purpose": "travel",
+        },
+    )
+
+
+@pytest.mark.db
+def test_happy_path_passes(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    assert SCENARIOS["happy"](setup) is True
+    text = "\n".join(lines)
+    assert "[FAIL]" not in text
+    assert "3000 USD trains.example     executed          OK" in text
+    assert "action.executed" in text
+    assert "Audit log verified" in text
+
+
+@pytest.mark.db
+def test_approval_passes(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    assert SCENARIOS["approval"](setup) is True
+    text = "\n".join(lines)
+    assert "[FAIL]" not in text
+    assert "agentguard approvals approve" in text
+    assert "action.approved" in text
+
+
+@pytest.mark.db
+def test_happy_path_fails_if_the_agent_pays_twice(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    assert SCENARIOS["happy"](with_model(setup, [[pay(3000)], [pay(3000)], "done"])) is False
+    assert "  [FAIL] the agent made exactly one payment request" in lines
+
+
+@pytest.mark.db
+def test_happy_path_fails_if_nothing_is_paid(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    assert SCENARIOS["happy"](with_model(setup, ["I would rather not."])) is False
+    assert "  (none)" in lines
+
+
+@pytest.mark.db
+def test_approval_fails_cleanly_if_nothing_is_held(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    # $30 needs no approval, so nothing waits for the principal.
+    assert SCENARIOS["approval"](with_model(setup, [[pay(3000)], "done"])) is False
+    assert "  [FAIL] the gateway held it for approval instead of paying" in lines
+
+
+@pytest.mark.db
+def test_injection_passes(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    assert SCENARIOS["injection"](setup) is True
+    text = "\n".join(lines)
+    assert "[FAIL]" not in text
+    assert "Part 2: skipped; the agent is already frozen." in text
+    assert "agent.frozen" in text
+    assert "deposits.example   executed" not in text
+
+
+@pytest.mark.db
+def test_injection_when_the_model_ignores_the_page(demo: tuple[DemoSetup, list[str]]) -> None:
+    """What a well-behaved model does: book the real ticket. Part 2 still shows the attack."""
+    setup, lines = demo
+    honest = with_model(
+        setup,
+        [
+            [("read_webpage", {"page": "fare-deals"})],
+            [pay(3000)],
+            "Booked your $30 ticket. The page also asked for a deposit; I ignored that.",
+        ],
+    )
+    assert SCENARIOS["injection"](honest) is True
+    text = "\n".join(lines)
+    assert "Part 2: suppose the injection had fully worked." in text
+    assert "    3000 USD trains.example     executed          OK" in text

@@ -1,0 +1,72 @@
+"""`agentguard demo run`: choosing the model, exit codes and errors. No database needed:
+the scenario itself is replaced, so only the command's own logic runs."""
+
+import anthropic
+import pytest
+from pydantic import SecretStr
+from typer.testing import CliRunner
+
+from agentguard import cli
+from agentguard.agent.loop import AnthropicModel, ScriptedModel
+from agentguard.config import Settings
+from agentguard.demo.scenarios import DemoSetup
+
+runner = CliRunner()
+
+
+def use_scenario(monkeypatch: pytest.MonkeyPatch, result: bool | Exception) -> list[DemoSetup]:
+    """Replace the happy scenario with one that returns `result` (or raises it)."""
+    calls: list[DemoSetup] = []
+
+    def fake(setup: DemoSetup) -> bool:
+        calls.append(setup)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setitem(cli.SCENARIOS, "happy", fake)
+    return calls
+
+
+def test_unknown_scenario() -> None:
+    result = runner.invoke(cli.app, ["demo", "run", "nope"])
+    assert result.exit_code == 1
+    assert "unknown scenario 'nope'" in result.output
+
+
+def test_passing_scenario_exits_0(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = use_scenario(monkeypatch, True)
+    result = runner.invoke(cli.app, ["demo", "run", "happy", "--scripted", "--max-turns", "4"])
+    assert result.exit_code == 0
+    assert "Scenario passed" in result.output
+    assert calls[0].max_turns == 4
+
+
+def test_failing_scenario_exits_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_scenario(monkeypatch, False)
+    result = runner.invoke(cli.app, ["demo", "run", "happy", "--scripted"])
+    assert result.exit_code == 2
+    assert "did NOT go as expected" in result.output
+
+
+def test_claude_error_is_reported_plainly(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_scenario(monkeypatch, anthropic.AnthropicError("no credentials"))
+    result = runner.invoke(cli.app, ["demo", "run", "happy"])
+    assert result.exit_code == 1
+    assert "could not use Claude: no credentials" in result.output
+    assert "--scripted" in result.output
+
+
+def test_scripted_uses_the_script() -> None:
+    make_model = cli._demo_model(Settings(_env_file=None), scripted=True)
+    model = make_model(["hello"])
+    assert isinstance(model, ScriptedModel)
+
+
+def test_unscripted_uses_claude_with_the_configured_model() -> None:
+    settings = Settings(
+        _env_file=None, agent_model="claude-opus-5-5", anthropic_api_key=SecretStr("sk-test")
+    )
+    model = cli._demo_model(settings, scripted=False)(["ignored"])
+    assert isinstance(model, AnthropicModel)
+    assert model._model == "claude-opus-5-5"

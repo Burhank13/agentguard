@@ -13,11 +13,12 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, NoReturn
 
+import anthropic
 import typer
 from pydantic import ValidationError
 from sqlalchemy import create_engine
@@ -26,6 +27,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from agentguard import __version__
+from agentguard.agent.loop import AnthropicModel, Model, ScriptedModel, ScriptedTurn
 from agentguard.agent_client import GatewayClient, GatewayUnreachable
 from agentguard.approvals.service import (
     ApprovalError,
@@ -38,7 +40,7 @@ from agentguard.approvals.service import (
 from agentguard.audit import events
 from agentguard.audit.query import DEFAULT_PAGE, MAX_PAGE, read_entries
 from agentguard.audit.verifier import AuditReport, verify_database
-from agentguard.config import get_settings
+from agentguard.config import Settings, get_settings
 from agentguard.core.crypto import (
     CryptoError,
     generate_keypair,
@@ -57,6 +59,8 @@ from agentguard.delegation.service import (
     sign_delegation,
     verify_delegation,
 )
+from agentguard.demo.scenarios import SCENARIOS, DemoSetup
+from agentguard.gateway.app import app as gateway_app
 from agentguard.monitor.breaker import BreakerError, unfreeze
 from agentguard.monitor.runner import PassResult, run_pass
 from agentguard.payments.default import get_payment_adapter
@@ -83,6 +87,8 @@ approvals_app = typer.Typer(
 app.add_typer(approvals_app, name="approvals")
 monitor_app = typer.Typer(help="Watch agents for trouble.", no_args_is_help=True)
 app.add_typer(monitor_app, name="monitor")
+demo_app = typer.Typer(help="Run the demo scenarios end to end.", no_args_is_help=True)
+app.add_typer(demo_app, name="demo")
 
 
 @app.callback()
@@ -402,6 +408,57 @@ def monitor_run(
             _sleep(every)
     except KeyboardInterrupt:
         typer.echo("stopped")
+
+
+@demo_app.command("run")
+def demo_run(
+    scenario: Annotated[str, typer.Argument(help=f"One of: {', '.join(SCENARIOS)}")],
+    scripted: Annotated[
+        bool, typer.Option(help="Play a fixed script instead of calling Claude (no API key)")
+    ] = False,
+    max_turns: Annotated[int, typer.Option(min=1, max=50, help="Model turns allowed")] = 10,
+) -> None:
+    """Run one scenario: a fresh agent, the gateway, the demo merchant and the monitor.
+
+    Exit code 0 if every check passed, 2 if one failed, 1 on error.
+    """
+    run = SCENARIOS.get(scenario)
+    if run is None:
+        _fail(f"unknown scenario {scenario!r}; choose from {', '.join(SCENARIOS)}")
+    settings = get_settings()
+    setup = DemoSetup(
+        factory=get_session_factory(),
+        engine=get_engine(),
+        settings=settings,
+        gateway_app=gateway_app,
+        out=typer.echo,
+        make_model=_demo_model(settings, scripted=scripted),
+        max_turns=max_turns,
+    )
+    typer.echo(f"Scenario: {scenario} ({'scripted agent' if scripted else settings.agent_model})")
+    try:
+        passed = run(setup)
+    except anthropic.AnthropicError as exc:
+        _fail(f"the agent could not use Claude: {exc}. Set ANTHROPIC_API_KEY, or use --scripted")
+    except OperationalError:
+        _fail("cannot reach the database; is `docker compose up -d` running?")
+    typer.echo("")
+    typer.echo("Scenario passed" if passed else "Scenario did NOT go as expected")
+    if not passed:
+        raise typer.Exit(code=2)
+
+
+def _demo_model(settings: Settings, *, scripted: bool) -> Callable[[Sequence[ScriptedTurn]], Model]:
+    """How a scenario gets its model: a script player, or Claude (which ignores the script)."""
+    if scripted:
+        return ScriptedModel
+
+    def claude(script: Sequence[ScriptedTurn]) -> Model:
+        key = settings.anthropic_api_key
+        client = anthropic.Anthropic(api_key=key.get_secret_value() if key else None)
+        return AnthropicModel(client, settings.agent_model)
+
+    return claude
 
 
 def _print_pass(result: PassResult) -> None:
