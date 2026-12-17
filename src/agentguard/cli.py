@@ -426,6 +426,7 @@ def demo_run(
     if run is None:
         _fail(f"unknown scenario {scenario!r}; choose from {', '.join(SCENARIOS)}")
     settings = get_settings()
+    owner = create_engine(settings.database_url)
     setup = DemoSetup(
         factory=get_session_factory(),
         engine=get_engine(),
@@ -434,6 +435,8 @@ def demo_run(
         out=typer.echo,
         make_model=_demo_model(settings, scripted=scripted),
         max_turns=max_turns,
+        # Only `tamper` connects with it: it plays an insider who owns the database.
+        owner_engine=owner,
     )
     typer.echo(f"Scenario: {scenario} ({'scripted agent' if scripted else settings.agent_model})")
     try:
@@ -442,6 +445,8 @@ def demo_run(
         _fail(f"the agent could not use Claude: {exc}. Set ANTHROPIC_API_KEY, or use --scripted")
     except OperationalError:
         _fail("cannot reach the database; is `docker compose up -d` running?")
+    finally:
+        owner.dispose()
     typer.echo("")
     typer.echo("Scenario passed" if passed else "Scenario did NOT go as expected")
     if not passed:

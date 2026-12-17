@@ -4,6 +4,7 @@ Like the live gateway tests, nothing here is rolled back: the gateway, the monit
 scenario each use their own connections and commit. Everything is deleted afterwards.
 """
 
+import datetime as dt
 import json
 from collections.abc import Iterator, Sequence
 from typing import Any
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from agentguard.agent.loop import ScriptedModel, ScriptedTurn
 from agentguard.agent_client import GatewayUnreachable, urllib_send
+from agentguard.audit.verifier import verify_database
 from agentguard.config import Settings
 from agentguard.db.models import (
     ActionRequest,
@@ -25,7 +27,7 @@ from agentguard.db.models import (
     Principal,
 )
 from agentguard.db.session import get_session
-from agentguard.demo.harness import Checks, serve
+from agentguard.demo.harness import Checks, demo_world, serve
 from agentguard.demo.merchant import merchant_app
 from agentguard.demo.scenarios import (
     APPROVAL_SCRIPT,
@@ -33,6 +35,8 @@ from agentguard.demo.scenarios import (
     SCENARIOS,
     DemoSetup,
     attack_script,
+    decided_entry,
+    forge_amount,
     money,
 )
 from agentguard.gateway.app import app
@@ -94,6 +98,26 @@ def test_attack_script_reads_the_page_then_alternates_merchants() -> None:
     assert isinstance(script[-1], str)
 
 
+def test_forge_amount_cuts_the_amount_and_stays_canonical() -> None:
+    original = '{"amount_minor":3000,"currency":"USD","merchant":"trains.example"}'
+    assert forge_amount(original) == (
+        '{"amount_minor":300,"currency":"USD","merchant":"trains.example"}'
+    )
+
+
+def test_tamper_needs_the_owner_login() -> None:
+    setup = DemoSetup(
+        factory=sessionmaker(),
+        engine=None,  # type: ignore[arg-type]  # never reached
+        settings=Settings(_env_file=None),
+        gateway_app=app,
+        out=print,
+        make_model=ScriptedModel,
+    )
+    with pytest.raises(ValueError, match="owner"):
+        SCENARIOS["tamper"](setup)
+
+
 # --- scenarios against the database --------------------------------------------------------
 
 
@@ -120,6 +144,7 @@ def demo(
         out=lines.append,
         make_model=ScriptedModel,
         monitor_every=0.2,
+        owner_engine=engine,
     )
     yield setup, lines
     app.dependency_overrides.clear()
@@ -224,3 +249,24 @@ def test_injection_when_the_model_ignores_the_page(demo: tuple[DemoSetup, list[s
     text = "\n".join(lines)
     assert "Part 2: suppose the injection had fully worked." in text
     assert "    3000 USD trains.example     executed          OK" in text
+
+
+@pytest.mark.db
+def test_tamper_passes_and_leaves_the_log_valid(
+    demo: tuple[DemoSetup, list[str]], app_engine: Engine
+) -> None:
+    setup, lines = demo
+    assert SCENARIOS["tamper"](setup) is True
+    text = "\n".join(lines)
+    assert "[FAIL]" not in text
+    assert "refused by the append-only trigger" in text
+    assert "PAYLOAD_HASH_MISMATCH" in text
+    assert verify_database(app_engine).ok  # the row really was put back
+
+
+@pytest.mark.db
+def test_decided_entry_needs_a_payment(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, _ = demo
+    world = demo_world(setup.factory, now=dt.datetime.now(dt.UTC))
+    with pytest.raises(LookupError):
+        decided_entry(setup.factory, world.agent_id)

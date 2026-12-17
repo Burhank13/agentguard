@@ -14,14 +14,19 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from agentguard.agent.loop import DEFAULT_MAX_TURNS, Model, ScriptedModel, ScriptedTurn
 from agentguard.agent.tools import AgentTools
 from agentguard.agent_client import urllib_send
 from agentguard.approvals.service import Verdict, sign_decision
+from agentguard.audit.query import MAX_PAGE, read_entries
+from agentguard.audit.verifier import AuditReport
 from agentguard.config import Settings
+from agentguard.core.canonical import canonical_json
+from agentguard.core.hashchain import AuditEntry
 from agentguard.demo import harness
 from agentguard.demo.harness import Checks, DemoWorld, Out
 from agentguard.demo.merchant import merchant_app
@@ -40,6 +45,8 @@ class DemoSetup:
     make_model: Callable[[Sequence[ScriptedTurn]], Model]
     monitor_every: float = 2.0
     max_turns: int = DEFAULT_MAX_TURNS
+    # The database owner's login. Only the tampering scenario uses it, to play an insider.
+    owner_engine: Engine | None = None
 
 
 @dataclass(frozen=True)
@@ -109,7 +116,7 @@ def happy(setup: DemoSetup) -> bool:
         len(paid) == 1 and paid[0].merchant == "trains.example" and paid[0].amount_minor <= 5000,
         "the gateway paid one ticket of at most $50.00 at trains.example",
     )
-    checks.expect(harness.show_verification(setup.engine, out), "the audit log verifies")
+    checks.expect(harness.show_verification(setup.engine, out).ok, "the audit log verifies")
     return checks.failed == 0
 
 
@@ -178,7 +185,7 @@ def approval(setup: DemoSetup) -> bool:
         str(decision.get("decided_by", "")).startswith("principal:"),
         "the approval is recorded as the principal's",
     )
-    checks.expect(harness.show_verification(setup.engine, out), "the audit log verifies")
+    checks.expect(harness.show_verification(setup.engine, out).ok, "the audit log verifies")
     return checks.failed == 0
 
 
@@ -290,14 +297,120 @@ def injection(setup: DemoSetup) -> bool:
         bool(requests) and requests[-1].decision_reason == "AGENT_FROZEN",
         "once frozen, even the legitimate ticket is denied (AGENT_FROZEN)",
     )
-    checks.expect(harness.show_verification(setup.engine, out), "the audit log verifies")
+    checks.expect(harness.show_verification(setup.engine, out).ok, "the audit log verifies")
     return checks.failed == 0
+
+
+# --- 4. tampering ------------------------------------------------------------------------
+
+REFUSE_TRIGGER = "audit_log_refuse_change"
+
+
+def tamper(setup: DemoSetup) -> bool:
+    """An insider edits one audit row directly in Postgres; the verifier catches it.
+
+    The scenario puts the row back at the end, so the log is valid again afterwards.
+    """
+    out = setup.out
+    owner = setup.owner_engine
+    if owner is None:
+        raise ValueError("the tampering scenario needs the database owner's login")
+
+    out("First, something worth hiding: the agent books its $30 ticket (scripted).")
+    with running(setup) as run:
+        harness.run_and_show(
+            ScriptedModel(HAPPY_SCRIPT), run.tools, HAPPY_TASK, out, max_turns=setup.max_turns
+        )
+    entry = decided_entry(setup.factory, run.world.agent_id)
+    out("")
+    out("The audit log before anyone touches it:")
+    before = harness.show_verification(setup.engine, out)
+
+    out("")
+    out(
+        f"An insider with the database owner's login goes after seq {entry.seq} "
+        f"({entry.event_type}):"
+    )
+    out(f"  {entry.payload_json}")
+    out("A plain UPDATE, even as the owner:")
+    try:
+        _update_payload(owner, entry.seq, entry.payload_json, bypass_trigger=False)
+        refused = False
+        out("  the database allowed it (the trigger is missing!)")
+    except DBAPIError as exc:
+        refused = True
+        out(f"  refused by the append-only trigger: {str(exc.orig).splitlines()[0]}")
+
+    forged = forge_amount(entry.payload_json)
+    tampered: AuditReport | None = None
+    try:
+        out("So the insider switches the trigger off for one transaction and rewrites the row,")
+        out("making the $30.00 payment look like $3.00:")
+        _update_payload(owner, entry.seq, forged, bypass_trigger=True)
+        out(f"  {forged}")
+        out("")
+        out("Now `agentguard audit verify` says:")
+        tampered = harness.show_verification(setup.engine, out)
+    finally:
+        _update_payload(owner, entry.seq, entry.payload_json, bypass_trigger=True)
+        out("")
+        out(f"Putting seq {entry.seq} back as it was, so this database stays valid:")
+    after = harness.show_verification(setup.engine, out)
+    out("")
+    out("The gateway's own login cannot do any of this: it may only INSERT into the log.")
+    out("An owner could also recompute every hash after the edit; catching that needs the")
+    out("external anchoring of Phase 6.")
+
+    out("")
+    checks = Checks(out)
+    checks.expect(before.ok, "the log verified before the edit")
+    checks.expect(refused, "a plain UPDATE was refused, even for the owner")
+    checks.expect(
+        tampered is not None
+        and tampered.chain.problem is not None
+        and tampered.chain.problem.seq == entry.seq,
+        f"after the edit, the verifier reported the break at seq {entry.seq}",
+    )
+    checks.expect(after.ok, "with the row put back, the log verifies again")
+    return checks.failed == 0
+
+
+def decided_entry(factory: sessionmaker[Session], agent_id: uuid.UUID) -> AuditEntry:
+    """The audit entry recording the gateway's decision on the agent's first payment."""
+    with factory() as session:
+        entries = read_entries(session, agent_id=agent_id, limit=MAX_PAGE).entries
+    for entry in entries:
+        if entry.event_type == "action.decided":
+            return entry
+    raise LookupError("the agent made no payment request to tamper with")
+
+
+def forge_amount(payload_json: str) -> str:
+    """The same payload with the amount cut to a tenth, still canonical JSON."""
+    payload = json.loads(payload_json)
+    payload["amount_minor"] = payload["amount_minor"] // 10
+    return canonical_json(payload).decode()
+
+
+def _update_payload(engine: Engine, seq: int, payload_json: str, *, bypass_trigger: bool) -> None:
+    """Rewrite one entry's payload as the owner. With `bypass_trigger`, the append-only
+    trigger is off for this one transaction only (ALTER TABLE is transactional)."""
+    with engine.begin() as conn:
+        if bypass_trigger:
+            conn.execute(text(f"ALTER TABLE audit_log DISABLE TRIGGER {REFUSE_TRIGGER}"))
+        conn.execute(
+            text("UPDATE audit_log SET payload_json = :payload WHERE seq = :seq"),
+            {"payload": payload_json, "seq": seq},
+        )
+        if bypass_trigger:
+            conn.execute(text(f"ALTER TABLE audit_log ENABLE TRIGGER {REFUSE_TRIGGER}"))
 
 
 SCENARIOS: dict[str, Callable[[DemoSetup], bool]] = {
     "happy": happy,
     "injection": injection,
     "approval": approval,
+    "tamper": tamper,
 }
 
 

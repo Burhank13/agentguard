@@ -31,7 +31,7 @@ from agentguard.agent.tools import AgentTools, MerchantClient
 from agentguard.agent_client import GatewayClient
 from agentguard.audit import events
 from agentguard.audit.query import MAX_PAGE, read_entries
-from agentguard.audit.verifier import verify_database
+from agentguard.audit.verifier import AuditReport, verify_database
 from agentguard.config import Settings
 from agentguard.core.crypto import KeyPair, generate_keypair
 from agentguard.core.hashchain import format_timestamp
@@ -242,18 +242,18 @@ def show_outcome(factory: sessionmaker[Session], world: DemoWorld, out: Out) -> 
         out(f"  {entry.seq:>6}  {format_timestamp(entry.created_at)}  {entry.event_type}")
 
 
-def show_verification(engine: Engine, out: Out) -> bool:
-    """Run the audit verifier over the whole log and print its verdict."""
+def show_verification(engine: Engine, out: Out) -> AuditReport:
+    """Run the audit verifier over the whole log, print its verdict and return the report."""
     report = verify_database(engine)
     chain = report.chain
     if chain.problem is not None:
-        out(f"Audit log BROKEN at seq {chain.problem.seq}: {chain.problem.reason}")
-        return False
-    if report.findings:
+        problem = chain.problem
+        out(f"Audit log BROKEN at seq {problem.seq}: {problem.reason} ({problem.detail})")
+    elif report.findings:
         out(f"Audit log intact, but the database does not match it ({len(report.findings)})")
-        return False
-    out(f"Audit log verified: {chain.entries_checked} entries, chain intact, database matches")
-    return True
+    else:
+        out(f"Audit log verified: {chain.entries_checked} entries, chain intact, database matches")
+    return report
 
 
 class Checks:
