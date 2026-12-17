@@ -27,3 +27,21 @@ def test_approval_ttl_must_be_sensible(monkeypatch: pytest.MonkeyPatch, seconds:
     monkeypatch.setenv("APPROVAL_TTL_SECONDS", seconds)
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_agent_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.agent_model == "claude-sonnet-5-5"
+    assert settings.anthropic_api_key is None
+
+
+def test_agent_settings_read_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_MODEL", "claude-opus-5-5")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    settings = Settings(_env_file=None)
+    assert settings.agent_model == "claude-opus-5-5"
+    assert settings.anthropic_api_key is not None
+    assert settings.anthropic_api_key.get_secret_value() == "sk-test"
+    assert "sk-test" not in repr(settings)  # never printed by accident

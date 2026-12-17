@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     monitor_denials_min: int = Field(default=5, gt=0)
     monitor_denials_window_seconds: int = Field(default=600, gt=0)
 
+    # The demo agent (agentguard.agent). Blank key: the Anthropic SDK looks for
+    # credentials itself (ANTHROPIC_API_KEY in the environment, or an `ant auth login`).
+    anthropic_api_key: SecretStr | None = None
+    agent_model: str = Field(default="claude-sonnet-5-5", min_length=1)
+
     @property
     def approval_ttl(self) -> dt.timedelta:
         return dt.timedelta(seconds=self.approval_ttl_seconds)
