@@ -28,6 +28,7 @@ __all__ = [
     "Agent",
     "Alert",
     "Approval",
+    "AuditAnchor",
     "AuditLogEntry",
     "Base",
     "Delegation",
@@ -302,3 +303,28 @@ class AuditLogEntry(Base):
             prev_hash=self.prev_hash,
             entry_hash=self.entry_hash,
         )
+
+
+class AuditAnchor(Base):
+    """A Merkle root over audit entries from_seq..to_seq, published to a witness.
+
+    Append-only, and each range starts right after the previous one (migration 0009).
+    Our own note of what was anchored; the proof is what the witness holds.
+    """
+
+    __tablename__ = "anchors"
+    __table_args__ = (
+        CheckConstraint("from_seq > 0", name="from_seq_positive"),
+        CheckConstraint("to_seq >= from_seq", name="range"),
+        CheckConstraint(f"merkle_root ~ {_HEX64}", name="merkle_root"),
+        CheckConstraint("anchor_type ~ '^[a-z][a-z0-9_]{0,29}$'", name="anchor_type"),
+        CheckConstraint("length(anchor_ref) BETWEEN 1 AND 100000", name="anchor_ref"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    from_seq: Mapped[int] = mapped_column(BigInteger, ForeignKey("audit_log.seq"), unique=True)
+    to_seq: Mapped[int] = mapped_column(BigInteger, ForeignKey("audit_log.seq"), unique=True)
+    merkle_root: Mapped[str] = mapped_column(String(64))
+    anchor_type: Mapped[str] = mapped_column(String(30))
+    anchor_ref: Mapped[str] = mapped_column(Text)  # the witness's reference; may be long
+    created_at: Mapped[dt.datetime] = _created_at()

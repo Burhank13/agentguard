@@ -15,8 +15,9 @@ Two questions:
 The cross-check only runs on an intact log: events after a break cannot be trusted, so
 comparing against them would only produce noise.
 
-What this cannot catch on its own: someone who rewrites rows *and* rebuilds the whole log
-to match. External anchoring (Phase 6) catches that.
+3. Given an anchor (a witness), is the log still the one that was anchored? See
+   `anchoring.check`. This is what catches someone who rewrites rows *and* rebuilds the
+   whole log to match, which the first two checks cannot see.
 """
 
 import hashlib
@@ -29,6 +30,8 @@ from typing import Any
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
+from agentguard.anchoring.base import Anchor
+from agentguard.anchoring.check import AnchorCheck, check_anchors
 from agentguard.audit.events import EventType
 from agentguard.core.hashchain import AuditEntry, ChainResult, format_timestamp, verify_chain
 from agentguard.db.models import (
@@ -36,6 +39,7 @@ from agentguard.db.models import (
     Agent,
     Alert,
     Approval,
+    AuditAnchor,
     AuditLogEntry,
     Delegation,
     Principal,
@@ -66,10 +70,12 @@ class AuditReport:
     chain: ChainResult
     cross_checked: bool  # False when the chain is broken
     findings: tuple[Finding, ...] = ()
+    anchors: AnchorCheck | None = None  # None when no anchor was given
 
     @property
     def ok(self) -> bool:
-        return self.chain.ok and not self.findings
+        anchors_ok = self.anchors is None or self.anchors.ok
+        return self.chain.ok and not self.findings and anchors_ok
 
 
 @dataclass(frozen=True)
@@ -110,6 +116,7 @@ _SUBJECT_FIELD = {
     EventType.AGENT_FROZEN: "agent_id",
     EventType.AGENT_UNFROZEN: "agent_id",
     EventType.ALERT_RAISED: "alert_id",
+    EventType.ANCHOR_PUBLISHED: "anchor_id",
     EventType.DELEGATION_ISSUED: "delegation_id",
     EventType.DELEGATION_REVOKED: "delegation_id",
     EventType.ACTION_DECIDED: "action_id",
@@ -121,7 +128,7 @@ _SUBJECT_FIELD = {
 }
 
 
-def verify_database(engine: Engine) -> AuditReport:
+def verify_database(engine: Engine, anchor: Anchor | None = None) -> AuditReport:
     """`verify_log` in one read-only snapshot, so the log and the rows are seen at one moment.
 
     Without the snapshot, a principal registered between reading the log and reading the
@@ -129,11 +136,16 @@ def verify_database(engine: Engine) -> AuditReport:
     """
     snapshot = engine.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
     with Session(snapshot) as session, session.begin():
-        return verify_log(session)
+        return verify_log(session, anchor)
 
 
-def verify_log(session: Session) -> AuditReport:
-    """Verify the chain, then cross-check the database against it."""
+def verify_log(session: Session, anchor: Anchor | None = None) -> AuditReport:
+    """Verify the chain, cross-check the database against it and, given an anchor, check
+    the log against the witness.
+
+    The anchor check runs even when the chain is broken: which anchored ranges no longer
+    match is useful to know either way.
+    """
     events = _Events()
 
     def entries() -> Iterator[AuditEntry]:
@@ -149,13 +161,15 @@ def verify_log(session: Session) -> AuditReport:
             yield entry
 
     chain = verify_chain(entries())
+    anchors = check_anchors(session, anchor) if anchor is not None else None
     if not chain.ok:
-        return AuditReport(chain, cross_checked=False)  # the noted events are not trusted
+        # The noted events are not trusted.
+        return AuditReport(chain, cross_checked=False, anchors=anchors)
 
     findings: list[Finding] = []
     for check in _CHECKS:
         findings.extend(check(session, events))
-    return AuditReport(chain, cross_checked=True, findings=tuple(findings))
+    return AuditReport(chain, cross_checked=True, findings=tuple(findings), anchors=anchors)
 
 
 # --- cross-checks: one per table ---------------------------------------------------------
@@ -379,6 +393,29 @@ def _check_alerts(session: Session, events: _Events) -> Iterator[Finding]:
     yield from _missing(events, EventType.ALERT_RAISED, "alert")
 
 
+def _check_anchors(session: Session, events: _Events) -> Iterator[Finding]:
+    """Our anchors rows against their events. (Against the witness: `anchoring.check`.)"""
+    for anchor in session.scalars(select(AuditAnchor)):
+        subject = f"anchor:{anchor.id}"
+        logged = events.pop(EventType.ANCHOR_PUBLISHED, str(anchor.id))
+        if logged is None:
+            yield Finding(FindingKind.NOT_LOGGED, subject, None, "no anchor.published event")
+            continue
+        changed = _differences(
+            logged.payload,
+            {
+                "from_seq": anchor.from_seq,
+                "to_seq": anchor.to_seq,
+                "merkle_root": anchor.merkle_root,
+                "anchor_type": anchor.anchor_type,
+                "anchor_ref": anchor.anchor_ref,
+            },
+        )
+        if changed:
+            yield Finding(FindingKind.ROW_CHANGED, subject, logged.seq, changed)
+    yield from _missing(events, EventType.ANCHOR_PUBLISHED, "anchor")
+
+
 _CHECKS: tuple[Callable[[Session, _Events], Iterator[Finding]], ...] = (
     _check_principals,
     _check_agents,
@@ -386,6 +423,7 @@ _CHECKS: tuple[Callable[[Session, _Events], Iterator[Finding]], ...] = (
     _check_approvals,  # before _check_actions, which uses up the decision events
     _check_actions,
     _check_alerts,
+    _check_anchors,
 )
 
 

@@ -124,6 +124,10 @@ def wipe_audit_log(engine: Engine) -> None:
     Only tests do this; it is the insider power that the hash chain and anchoring expose.
     """
     with engine.begin() as connection:
+        # Anchors point at audit entries, so they go first (also append-only).
+        connection.execute(text("ALTER TABLE anchors DISABLE TRIGGER anchors_refuse_change"))
+        connection.execute(text("DELETE FROM anchors"))
+        connection.execute(text("ALTER TABLE anchors ENABLE TRIGGER anchors_refuse_change"))
         connection.execute(text("ALTER TABLE audit_log DISABLE TRIGGER audit_log_refuse_change"))
         connection.execute(text("DELETE FROM audit_log"))
         connection.execute(text("ALTER TABLE audit_log ENABLE TRIGGER audit_log_refuse_change"))

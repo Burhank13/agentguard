@@ -153,15 +153,19 @@ def build_entry(
     )
 
 
-def verify_chain(entries: Iterable[AuditEntry]) -> ChainResult:
-    """Walk the entries (in seq order, starting at seq 1) and report the first break.
+def verify_chain(entries: Iterable[AuditEntry], *, after: AuditEntry | None = None) -> ChainResult:
+    """Walk the entries (in seq order) and report the first break.
+
+    By default the walk starts at seq 1. With `after`, it checks only the entries that
+    follow `after`, which is taken as given (its own hash is not recomputed): the first
+    entry must be `after.seq + 1` and link to `after.entry_hash`.
 
     Every stored hash is recomputed rather than trusted. The walk stops at the first
     break: after it, every later link is suspect anyway.
     """
     count = 0
-    last_seq = 0
-    last_hash = GENESIS_HASH
+    last_seq = after.seq if after else 0
+    last_hash = after.entry_hash if after else GENESIS_HASH
 
     def broken(seq: int, reason: BreakReason, detail: str) -> ChainResult:
         return ChainResult(count, last_seq, last_hash, ChainBreak(seq, reason, detail))

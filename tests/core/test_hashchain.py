@@ -224,3 +224,37 @@ def test_malformed_stored_field_reported_not_raised() -> None:
 def test_truncated_tail_is_not_detectable_by_the_chain_alone() -> None:
     """Documented limit: dropping the newest entries leaves a valid chain (Phase 6 fixes)."""
     assert verify_chain(make_chain(10)[:7]).ok
+
+
+# --- checking a range that starts after seq 1 ----------------------------------------
+
+
+def test_range_after_an_entry_verifies() -> None:
+    entries = make_chain(10)
+    result = verify_chain(entries[4:], after=entries[3])
+    assert result.ok
+    assert (result.entries_checked, result.last_seq) == (6, 10)
+    assert result.last_hash == entries[-1].entry_hash
+
+
+def test_range_must_start_right_after() -> None:
+    entries = make_chain(10)
+    result = verify_chain(entries[5:], after=entries[3])
+    assert result.problem is not None
+    assert (result.problem.seq, result.problem.reason) == (5, BreakReason.SEQ_GAP)
+
+
+def test_range_must_link_to_the_entry_before() -> None:
+    entries = make_chain(10)
+    other = make_chain(4)[3]  # same seq, different history
+    other = dataclasses.replace(other, entry_hash="e" * 64)
+    result = verify_chain(entries[4:], after=other)
+    assert result.problem is not None
+    assert (result.problem.seq, result.problem.reason) == (5, BreakReason.PREV_HASH_MISMATCH)
+
+
+def test_empty_range_after_an_entry_is_ok() -> None:
+    entries = make_chain(3)
+    result = verify_chain([], after=entries[2])
+    assert result.ok
+    assert (result.entries_checked, result.last_seq) == (0, 3)

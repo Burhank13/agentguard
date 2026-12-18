@@ -29,6 +29,7 @@ from agentguard.db.models import (
     Agent,
     Alert,
     Approval,
+    AuditAnchor,
     AuditLogEntry,
     Delegation,
     Principal,
@@ -45,6 +46,7 @@ class EventType(StrEnum):
     AGENT_FROZEN = "agent.frozen"
     AGENT_UNFROZEN = "agent.unfrozen"
     ALERT_RAISED = "alert.raised"
+    ANCHOR_PUBLISHED = "anchor.published"
     DELEGATION_ISSUED = "delegation.issued"
     DELEGATION_REVOKED = "delegation.revoked"
     ACTION_DECIDED = "action.decided"
@@ -233,3 +235,23 @@ def action_paid(session: Session, action: ActionRequest) -> AuditLogEntry:
 def action_outcome_unknown(session: Session, action: ActionRequest) -> AuditLogEntry:
     """The provider did not answer: the money may or may not have moved."""
     return append(session, EventType.ACTION_OUTCOME_UNKNOWN, GATEWAY, {"action_id": str(action.id)})
+
+
+def anchor_published(session: Session, anchor: AuditAnchor) -> AuditLogEntry:
+    """A Merkle root over entries from_seq..to_seq was published to a witness.
+
+    This entry comes after to_seq, so it is covered by the next anchor, not this one.
+    """
+    return append(
+        session,
+        EventType.ANCHOR_PUBLISHED,
+        GATEWAY,
+        {
+            "anchor_id": str(anchor.id),
+            "from_seq": anchor.from_seq,
+            "to_seq": anchor.to_seq,
+            "merkle_root": anchor.merkle_root,
+            "anchor_type": anchor.anchor_type,
+            "anchor_ref": anchor.anchor_ref,
+        },
+    )

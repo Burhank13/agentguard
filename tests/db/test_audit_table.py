@@ -124,7 +124,9 @@ CHANGES = [
     "UPDATE audit_log SET payload_json = '{}' WHERE seq = 2",
     "DELETE FROM audit_log WHERE seq = 3",
     "DELETE FROM audit_log",
-    "TRUNCATE audit_log",
+    # CASCADE: a plain TRUNCATE is now refused earlier, because anchors reference the log
+    # (migration 0009). With CASCADE it reaches the trigger, which is what is tested here.
+    "TRUNCATE audit_log CASCADE",
 ]
 
 

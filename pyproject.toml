@@ -54,6 +54,7 @@ no_implicit_optional = true
 module = [
     "agentguard.core.*",
     "agentguard.agent.*",
+    "agentguard.anchoring.*",
     "agentguard.payments.*",
     "agentguard.audit.*",
     "agentguard.approvals.*",
