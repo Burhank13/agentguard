@@ -12,6 +12,7 @@ dependencies = [
     "pydantic>=2.14.1",
     "pydantic-settings>=2.15.0",
     "pynacl>=1.6.2",
+    "rfc3161-client>=1.0.9",
     "sqlalchemy>=2.1.4",
     "typer>=0.27.3",
     "uvicorn[standard]>=0.54.0",
@@ -66,7 +67,10 @@ strict = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
-markers = ["db: test requires a running PostgreSQL database"]
+markers = [
+    "db: test requires a running PostgreSQL database",
+    "network: test calls a public service; skipped unless --run-network",
+]
 
 [dependency-groups]
 dev = [

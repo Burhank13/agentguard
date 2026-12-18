@@ -8,12 +8,16 @@ rather than trust this server's verdict.
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from agentguard.anchoring.base import AnchorError
+from agentguard.anchoring.check import AnchorCheck
+from agentguard.anchoring.factory import get_anchor
 from agentguard.audit.query import DEFAULT_PAGE, MAX_PAGE, read_entries
 from agentguard.audit.verifier import AuditReport, verify_database
+from agentguard.config import Settings, get_settings
 from agentguard.core.hashchain import AuditEntry, format_timestamp
 from agentguard.db.session import get_engine, get_session
 from agentguard.gateway.auth import require_operator
@@ -51,6 +55,24 @@ class FindingView(BaseModel):
     detail: str
 
 
+class AnchorFindingView(BaseModel):
+    kind: str
+    anchor_ref: str
+    from_seq: int | None
+    to_seq: int | None
+    detail: str
+
+
+class AnchorCheckView(BaseModel):
+    ok: bool
+    anchor_type: str
+    listed: bool  # the witness's own list was checked, not just our anchors table
+    anchors_verified: int
+    anchored_through: int  # entries after this seq are protected by the chain only
+    skipped: int
+    findings: list[AnchorFindingView]
+
+
 class VerifyView(BaseModel):
     ok: bool
     entries_checked: int
@@ -59,11 +81,16 @@ class VerifyView(BaseModel):
     chain_problem: ChainBreakView | None
     cross_checked: bool
     findings: list[FindingView]
+    anchors: AnchorCheckView | None  # None when ANCHOR_TYPE=none
 
 
-def run_verification() -> AuditReport:
+def run_verification(settings: Annotated[Settings, Depends(get_settings)]) -> AuditReport:
     """The full check, in its own read-only snapshot of the database."""
-    return verify_database(get_engine())
+    try:
+        anchor = get_anchor(settings)
+    except AnchorError as exc:  # e.g. the TSA's certificate file cannot be read
+        raise HTTPException(503, f"the configured witness cannot be used: {exc}") from None
+    return verify_database(get_engine(), anchor)
 
 
 @router.get("")
@@ -82,7 +109,8 @@ def list_entries(
 
 @router.get("/verify")
 def verify(report: Annotated[AuditReport, Depends(run_verification)]) -> VerifyView:
-    """Recompute the chain and cross-check the database. 200 either way; see `ok`."""
+    """Recompute the chain, cross-check the database and check the log against the witness.
+    200 either way; see `ok`."""
     problem = report.chain.problem
     return VerifyView(
         ok=report.ok,
@@ -98,6 +126,28 @@ def verify(report: Annotated[AuditReport, Depends(run_verification)]) -> VerifyV
         findings=[
             FindingView(kind=f.kind, subject=f.subject, seq=f.seq, detail=f.detail)
             for f in report.findings
+        ],
+        anchors=_anchor_view(report.anchors) if report.anchors else None,
+    )
+
+
+def _anchor_view(check: AnchorCheck) -> AnchorCheckView:
+    return AnchorCheckView(
+        ok=check.ok,
+        anchor_type=check.anchor_type,
+        listed=check.listed,
+        anchors_verified=check.anchors_verified,
+        anchored_through=check.anchored_through,
+        skipped=check.skipped,
+        findings=[
+            AnchorFindingView(
+                kind=f.kind,
+                anchor_ref=f.anchor_ref,
+                from_seq=f.from_seq,
+                to_seq=f.to_seq,
+                detail=f.detail,
+            )
+            for f in check.findings
         ],
     )
 

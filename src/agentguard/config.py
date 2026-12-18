@@ -2,8 +2,10 @@
 
 import datetime as dt
 from functools import lru_cache
+from pathlib import Path
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agentguard.monitor.rules import Thresholds
@@ -37,6 +39,23 @@ class Settings(BaseSettings):
     # credentials itself (ANTHROPIC_API_KEY in the environment, or an `ant auth login`).
     anthropic_api_key: SecretStr | None = None
     agent_model: str = Field(default="claude-sonnet-5-5", min_length=1)
+
+    # Anchoring (agentguard.anchoring): where Merkle roots of the audit log are published.
+    # "local": a JSONL file at ANCHOR_FILE (dev and tests, or write-once storage).
+    # "rfc3161": tokens from the Time-Stamp Authority at ANCHOR_TSA_URL, checked against
+    #   the CA certificates in ANCHOR_TSA_CERTS; copies kept in ANCHOR_TOKEN_FILE.
+    # "none": no witness; `audit verify` then cannot catch a fully rebuilt log.
+    anchor_type: Literal["local", "rfc3161", "none"] = "local"
+    anchor_file: Path = Path("anchors.jsonl")
+    anchor_tsa_url: str = ""
+    anchor_tsa_certs: Path | None = None
+    anchor_token_file: Path = Path("anchor_tokens.jsonl")
+
+    @model_validator(mode="after")
+    def _tsa_configured(self) -> Self:
+        if self.anchor_type == "rfc3161" and not (self.anchor_tsa_url and self.anchor_tsa_certs):
+            raise ValueError("ANCHOR_TYPE=rfc3161 needs ANCHOR_TSA_URL and ANCHOR_TSA_CERTS")
+        return self
 
     @property
     def approval_ttl(self) -> dt.timedelta:

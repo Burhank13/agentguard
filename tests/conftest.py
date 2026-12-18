@@ -44,6 +44,23 @@ os.environ["APP_DATABASE_URL"] = ""  # ignore any dev app login in .env
 get_settings.cache_clear()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-network",
+        action="store_true",
+        help="also run tests marked `network`, which call public services (e.g. a TSA)",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if config.getoption("--run-network"):
+        return
+    skip = pytest.mark.skip(reason="calls a public service; run with --run-network")
+    for item in items:
+        if "network" in item.keywords:
+            item.add_marker(skip)
+
+
 def alembic_config() -> Config:
     config = Config(str(ROOT / "alembic.ini"))
     config.attributes["configure_logger"] = False

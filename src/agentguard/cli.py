@@ -9,6 +9,7 @@ sending it to the gateway over HTTP. It never touches the database or any paymen
 """
 
 import datetime as dt
+import hashlib
 import json
 import os
 import time
@@ -29,6 +30,11 @@ from sqlalchemy.orm import Session
 from agentguard import __version__
 from agentguard.agent.loop import AnthropicModel, Model, ScriptedModel, ScriptedTurn
 from agentguard.agent_client import GatewayClient, GatewayUnreachable
+from agentguard.anchoring.base import Anchor, AnchorError
+from agentguard.anchoring.check import AnchorCheck
+from agentguard.anchoring.factory import get_anchor
+from agentguard.anchoring.proof import InclusionProof, prove_entry
+from agentguard.anchoring.service import anchor_new_entries
 from agentguard.approvals.service import (
     ApprovalError,
     Outcome,
@@ -89,6 +95,10 @@ monitor_app = typer.Typer(help="Watch agents for trouble.", no_args_is_help=True
 app.add_typer(monitor_app, name="monitor")
 demo_app = typer.Typer(help="Run the demo scenarios end to end.", no_args_is_help=True)
 app.add_typer(demo_app, name="demo")
+anchor_app = typer.Typer(
+    help="Anchor the audit log to an outside witness (ANCHOR_TYPE).", no_args_is_help=True
+)
+app.add_typer(anchor_app, name="anchor")
 
 
 @app.callback()
@@ -298,14 +308,47 @@ def delegation_revoke(delegation_id: uuid.UUID) -> None:
 
 @audit_app.command("verify")
 def audit_verify() -> None:
-    """Check the log's hash chain and the database against it. Exit code 1 if tampered."""
+    """Check the log's hash chain, the database against it, and the log against the
+    witness (if ANCHOR_TYPE is set). Exit code 1 if tampered."""
     try:
-        report = verify_database(get_engine())
+        report = verify_database(get_engine(), _anchor_or_none())
     except OperationalError:
         _fail("cannot reach the database; is `docker compose up -d` running?")
     _print_report(report)
+    _print_anchor_check(report.anchors, last_seq=report.chain.last_seq)
     if not report.ok:
         raise typer.Exit(code=1)
+
+
+@audit_app.command("prove")
+def audit_prove(
+    seq: Annotated[int, typer.Argument(min=1, help="The entry to prove")],
+) -> None:
+    """Prove one entry is in an anchored range: its Merkle path to the witness's root.
+
+    Exit code 0 if the proof verifies, 1 if it does not or cannot be built.
+    """
+    anchor = _configured_anchor()
+    with _transaction() as session:
+        proof = prove_entry(session, anchor, seq)
+    _print_proof(proof)
+    if not (proof.verifies and proof.entry_intact):
+        raise typer.Exit(code=1)
+
+
+@anchor_app.command("run")
+def anchor_run() -> None:
+    """Anchor every audit entry since the last anchor, once."""
+    anchor = _configured_anchor()
+    with _session() as session:
+        row = anchor_new_entries(session, anchor)
+        session.commit()
+    if row is None:
+        typer.echo("nothing new to anchor")
+        return
+    typer.echo(f"anchored:  seq {row.from_seq}..{row.to_seq}")
+    typer.echo(f"root:      {row.merkle_root}")
+    typer.echo(f"witness:   {row.anchor_type} {_ref_label(row.anchor_ref)}")
 
 
 @audit_app.command("show")
@@ -536,6 +579,74 @@ def _print_report(report: AuditReport) -> None:
         typer.echo(f"  {finding.kind} {finding.subject}{at}: {finding.detail}")
 
 
+def _print_anchor_check(check: AnchorCheck | None, *, last_seq: int) -> None:
+    if check is None:
+        typer.echo("anchors not checked: ANCHOR_TYPE=none, so a fully rebuilt log would pass")
+        return
+    source = "the witness's own list" if check.listed else "our anchors table only"
+    typer.echo(
+        f"anchors ({check.anchor_type}, from {source}): {check.anchors_verified} match the "
+        f"witness, covering up to seq {check.anchored_through}"
+    )
+    if check.skipped:
+        typer.echo(f"  {check.skipped} anchors from another kind of witness were not checked")
+    if last_seq > check.anchored_through:
+        typer.echo(
+            f"  not anchored yet: seq {check.anchored_through + 1}..{last_seq} "
+            "(protected by the chain only until `agentguard anchor run`)"
+        )
+    if check.ok:
+        return
+    typer.echo(f"LOG DOES NOT MATCH THE WITNESS ({len(check.findings)} findings):")
+    for finding in check.findings:
+        span = f" seq {finding.from_seq}..{finding.to_seq}" if finding.from_seq is not None else ""
+        typer.echo(f"  {finding.kind}{span} ref {_ref_label(finding.anchor_ref)}: {finding.detail}")
+
+
+def _print_proof(proof: InclusionProof) -> None:
+    typer.echo(f"entry:       seq {proof.seq}")
+    typer.echo(f"entry hash:  {proof.entry_hash}")
+    typer.echo(
+        f"anchored in: seq {proof.from_seq}..{proof.to_seq} (leaf {proof.index} of "
+        f"{proof.tree_size}), at {format_timestamp(proof.anchored_at)}"
+    )
+    typer.echo(f"root:        {proof.root}")
+    typer.echo(f"witness:     {proof.anchor_type} {_ref_label(proof.anchor_ref)}")
+    typer.echo("path (leaf to root):")
+    for sibling in proof.path:
+        typer.echo(f"  {sibling}")
+    if not proof.entry_intact:
+        typer.echo("ENTRY DOES NOT MATCH ITS OWN HASH: its contents changed; run `audit verify`")
+    if proof.verifies:
+        typer.echo(f"proof verifies: seq {proof.seq} is in the root the witness holds")
+    else:
+        typer.echo(
+            "PROOF DOES NOT VERIFY: the log no longer gives the root the witness holds "
+            "(rewritten since anchoring); run `audit verify`"
+        )
+
+
+def _configured_anchor() -> Anchor:
+    anchor = _anchor_or_none()
+    if anchor is None:
+        _fail("no witness configured: set ANCHOR_TYPE (and ANCHOR_FILE) in .env")
+    return anchor
+
+
+def _anchor_or_none() -> Anchor | None:
+    try:
+        return get_anchor(get_settings())
+    except AnchorError as exc:  # e.g. the TSA's certificate file cannot be read
+        _fail(f"the configured witness cannot be used: {exc}")
+
+
+def _ref_label(ref: str) -> str:
+    """A witness reference short enough to print. An RFC 3161 ref is the whole token."""
+    if len(ref) <= 64:
+        return ref
+    return f"token sha256:{hashlib.sha256(ref.encode()).hexdigest()[:16]} ({len(ref)} chars)"
+
+
 def _now() -> dt.datetime:
     """The clock for approval deadlines and unfreezing. A function, so tests can pin it."""
     return dt.datetime.now(dt.UTC)
@@ -557,7 +668,7 @@ def _session() -> Iterator[Session]:
     try:
         with get_session_factory()() as session:
             yield session
-    except (DelegationError, ApprovalError, BreakerError) as exc:
+    except (DelegationError, ApprovalError, BreakerError, AnchorError) as exc:
         _fail(str(exc))
     except IntegrityError:
         _fail("that public key is already registered")

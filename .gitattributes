@@ -1,0 +1,2 @@
+# Recorded evidence (a real TSA token and its CA): keep byte-exact, no line-ending changes.
+tests/anchoring/data/** -text

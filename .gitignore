@@ -17,6 +17,7 @@ htmlcov/
 .env
 *.key
 anchors.jsonl
+anchor_tokens.jsonl
 
 # Editors / OS
 .vscode/

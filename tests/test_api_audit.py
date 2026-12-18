@@ -3,6 +3,7 @@
 import datetime as dt
 import secrets
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,12 +11,15 @@ from pydantic import SecretStr
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
+from agentguard.anchoring.local_file import LocalFileAnchor
+from agentguard.anchoring.service import anchor_new_entries
 from agentguard.audit.verifier import AuditReport, Finding, FindingKind
 from agentguard.config import Settings, get_settings
 from agentguard.core.hashchain import GENESIS_HASH, ChainResult, entry_hash, hash_bytes
 from agentguard.db.session import get_session
 from agentguard.gateway import audit
 from agentguard.gateway.app import app
+from tests.anchoring.test_check import rewrite_in_place
 from tests.audit_world import World, build_world, register
 from tests.conftest import commit_events, tamper_committed
 
@@ -27,14 +31,21 @@ def world(db_session: Session) -> World:
     return build_world(db_session)
 
 
+@pytest.fixture
+def witness_file(tmp_path: Path) -> Path:
+    return tmp_path / "anchors.jsonl"
+
+
 TOKEN = secrets.token_urlsafe(32)
 OPERATOR = {"Authorization": f"Bearer {TOKEN}"}
 
 
 @pytest.fixture
-def client(db_session: Session) -> Iterator[TestClient]:
+def client(db_session: Session, witness_file: Path) -> Iterator[TestClient]:
     app.dependency_overrides[get_session] = lambda: db_session
-    app.dependency_overrides[get_settings] = lambda: Settings(operator_token=SecretStr(TOKEN))
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        operator_token=SecretStr(TOKEN), anchor_type="local", anchor_file=witness_file
+    )
     yield TestClient(app)
     app.dependency_overrides.clear()
 
@@ -151,3 +162,74 @@ def test_verify_lists_findings(client: TestClient) -> None:
     assert body["findings"] == [
         {"kind": "KEY_CHANGED", "subject": "agent:x", "seq": 2, "detail": "public key differs"}
     ]
+
+
+# --- verify: the anchor check ----------------------------------------------------------
+
+
+def anchor_committed(engine: Engine, witness_file: Path) -> None:
+    with Session(engine) as session, session.begin():
+        anchor_new_entries(session, LocalFileAnchor(witness_file))
+
+
+@pytest.mark.usefixtures("committed_log")
+def test_verify_includes_the_anchor_check(
+    client: TestClient, engine: Engine, witness_file: Path
+) -> None:
+    commit_events(engine, 5)
+    anchor_committed(engine, witness_file)
+    body = client.get("/audit/verify", headers=OPERATOR).json()
+    assert body["ok"] is True
+    assert body["anchors"] == {
+        "ok": True,
+        "anchor_type": "local_file",
+        "listed": True,
+        "anchors_verified": 1,
+        "anchored_through": 5,
+        "skipped": 0,
+        "findings": [],
+    }
+
+
+@pytest.mark.usefixtures("committed_log")
+def test_verify_catches_a_full_rewrite(
+    client: TestClient, engine: Engine, witness_file: Path
+) -> None:
+    commit_events(engine, 5)
+    anchor_committed(engine, witness_file)
+    with Session(engine) as session, session.begin():
+        rewrite_in_place(session, {3: {"i": 999}})
+    body = client.get("/audit/verify", headers=OPERATOR).json()
+    assert body["ok"] is False
+    assert body["chain_problem"] is None  # the chain was rebuilt to match
+    assert body["findings"] == []
+    [finding] = body["anchors"]["findings"]
+    assert (finding["kind"], finding["from_seq"], finding["to_seq"]) == ("ROOT_MISMATCH", 1, 5)
+
+
+def test_verify_without_a_witness(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        operator_token=SecretStr(TOKEN), anchor_type="none"
+    )
+    seen: list[object] = []
+
+    def fake_verify(engine: object, anchor: object) -> AuditReport:
+        seen.append(anchor)
+        return AuditReport(ChainResult(0, 0, GENESIS_HASH, None), cross_checked=True)
+
+    monkeypatch.setattr(audit, "verify_database", fake_verify)
+    body = client.get("/audit/verify", headers=OPERATOR).json()
+    assert seen == [None]  # no witness was handed to the verifier
+    assert body["anchors"] is None
+
+
+def test_verify_with_an_unusable_witness_is_503(client: TestClient, tmp_path: Path) -> None:
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        operator_token=SecretStr(TOKEN),
+        anchor_type="rfc3161",
+        anchor_tsa_url="https://freetsa.org/tsr",
+        anchor_tsa_certs=tmp_path / "missing.pem",
+    )
+    response = client.get("/audit/verify", headers=OPERATOR)
+    assert response.status_code == 503
+    assert "cannot read TSA certificates" in response.json()["detail"]

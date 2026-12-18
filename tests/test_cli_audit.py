@@ -6,6 +6,7 @@ with as the owner. `show` reads a rolled-back world through the CLI's session fa
 
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine, create_engine, delete
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from typer.testing import CliRunner, Result
 
 from agentguard import cli
+from agentguard.config import Settings
 from agentguard.core.crypto import generate_keypair
 from agentguard.db.models import Principal
 from tests.audit_world import World, build_world
@@ -25,6 +27,13 @@ runner = CliRunner()
 
 def run(*args: str) -> Result:
     return runner.invoke(cli.app, list(args))
+
+
+@pytest.fixture(autouse=True)
+def empty_witness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not whatever anchors.jsonl the working folder holds (see test_cli_anchor.py)."""
+    settings = Settings(anchor_type="local", anchor_file=tmp_path / "anchors.jsonl")
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
 
 
 # --- audit verify --------------------------------------------------------------------
