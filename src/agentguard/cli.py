@@ -337,18 +337,64 @@ def audit_prove(
 
 
 @anchor_app.command("run")
-def anchor_run() -> None:
-    """Anchor every audit entry since the last anchor, once."""
+def anchor_run(
+    every: Annotated[
+        int | None,
+        typer.Option(
+            min=1, help="Repeat every N seconds until Ctrl+C (default ANCHOR_EVERY_SECONDS)"
+        ),
+    ] = None,
+    once: Annotated[
+        bool, typer.Option("--once", help="Run once, even if ANCHOR_EVERY_SECONDS is set")
+    ] = False,
+) -> None:
+    """Anchor every audit entry since the last anchor: once, or on a schedule.
+
+    On a schedule, a failed run (witness down, broken chain) is reported and retried at the
+    next interval rather than ending the loop.
+    """
     anchor = _configured_anchor()
-    with _session() as session:
-        row = anchor_new_entries(session, anchor)
-        session.commit()
-    if row is None:
-        typer.echo("nothing new to anchor")
+    interval = None if once else (every or get_settings().anchor_every_seconds)
+    if interval is None:
+        with _session() as session:
+            row = anchor_new_entries(session, anchor)
+            session.commit()
+        if row is None:
+            typer.echo("nothing new to anchor")
+            return
+        typer.echo(f"anchored:  seq {row.from_seq}..{row.to_seq}")
+        typer.echo(f"root:      {row.merkle_root}")
+        typer.echo(f"witness:   {row.anchor_type} {_ref_label(row.anchor_ref)}")
         return
-    typer.echo(f"anchored:  seq {row.from_seq}..{row.to_seq}")
-    typer.echo(f"root:      {row.merkle_root}")
-    typer.echo(f"witness:   {row.anchor_type} {_ref_label(row.anchor_ref)}")
+
+    typer.echo(f"anchoring to {anchor.anchor_type} every {interval}s; Ctrl+C to stop")
+    try:
+        while True:
+            _anchor_scheduled(anchor)
+            _sleep(interval)
+    except KeyboardInterrupt:
+        typer.echo("stopped")
+
+
+def _anchor_scheduled(anchor: Anchor) -> None:
+    """One scheduled run, reported on one line. Failures are printed, not raised."""
+    stamp = _format_time(_now())
+    try:
+        with get_session_factory()() as session:
+            row = anchor_new_entries(session, anchor)
+            session.commit()
+    except AnchorError as exc:
+        typer.echo(f"{stamp}  anchoring FAILED, retrying next time: {exc}", err=True)
+        return
+    except OperationalError:
+        typer.echo(f"{stamp}  anchoring FAILED, retrying next time: database unreachable", err=True)
+        return
+    if row is None:
+        typer.echo(f"{stamp}  nothing new to anchor")
+    else:
+        typer.echo(
+            f"{stamp}  anchored seq {row.from_seq}..{row.to_seq}  {_ref_label(row.anchor_ref)}"
+        )
 
 
 @audit_app.command("show")
@@ -480,12 +526,15 @@ def demo_run(
         max_turns=max_turns,
         # Only `tamper` connects with it: it plays an insider who owns the database.
         owner_engine=owner,
+        anchor=_anchor_or_none(),  # `tamper` anchors the log, then attacks it
     )
     typer.echo(f"Scenario: {scenario} ({'scripted agent' if scripted else settings.agent_model})")
     try:
         passed = run(setup)
     except anthropic.AnthropicError as exc:
         _fail(f"the agent could not use Claude: {exc}. Set ANTHROPIC_API_KEY, or use --scripted")
+    except AnchorError as exc:
+        _fail(f"anchoring failed: {exc}")
     except OperationalError:
         _fail("cannot reach the database; is `docker compose up -d` running?")
     finally:

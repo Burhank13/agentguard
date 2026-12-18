@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from agentguard.agent.loop import Model, RunResult, ToolCall, run_agent
 from agentguard.agent.tools import AgentTools, MerchantClient
 from agentguard.agent_client import GatewayClient
+from agentguard.anchoring.base import Anchor
 from agentguard.audit import events
 from agentguard.audit.query import MAX_PAGE, read_entries
 from agentguard.audit.verifier import AuditReport, verify_database
@@ -242,9 +243,12 @@ def show_outcome(factory: sessionmaker[Session], world: DemoWorld, out: Out) -> 
         out(f"  {entry.seq:>6}  {format_timestamp(entry.created_at)}  {entry.event_type}")
 
 
-def show_verification(engine: Engine, out: Out) -> AuditReport:
-    """Run the audit verifier over the whole log, print its verdict and return the report."""
-    report = verify_database(engine)
+def show_verification(engine: Engine, out: Out, anchor: Anchor | None = None) -> AuditReport:
+    """Run the audit verifier over the whole log, print its verdict and return the report.
+
+    With an anchor, the log is also checked against the witness.
+    """
+    report = verify_database(engine, anchor)
     chain = report.chain
     if chain.problem is not None:
         problem = chain.problem
@@ -253,6 +257,17 @@ def show_verification(engine: Engine, out: Out) -> AuditReport:
         out(f"Audit log intact, but the database does not match it ({len(report.findings)})")
     else:
         out(f"Audit log verified: {chain.entries_checked} entries, chain intact, database matches")
+    check = report.anchors
+    if check is None:
+        return report
+    if check.ok:
+        out(
+            f"Witness ({check.anchor_type}) agrees: {check.anchors_verified} anchors match, "
+            f"covering up to seq {check.anchored_through}"
+        )
+    for finding in check.findings:
+        span = f" seq {finding.from_seq}..{finding.to_seq}" if finding.from_seq else ""
+        out(f"Witness ({check.anchor_type}) DISAGREES: {finding.kind}{span}: {finding.detail}")
     return report
 
 

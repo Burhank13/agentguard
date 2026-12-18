@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     anchor_tsa_url: str = ""
     anchor_tsa_certs: Path | None = None
     anchor_token_file: Path = Path("anchor_tokens.jsonl")
+    # `agentguard anchor run` repeats every this many seconds (unset: runs once). Entries
+    # are only protected against a full rewrite once anchored, so this is the window.
+    anchor_every_seconds: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _tsa_configured(self) -> Self:

@@ -14,19 +14,23 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from agentguard.agent.loop import DEFAULT_MAX_TURNS, Model, ScriptedModel, ScriptedTurn
 from agentguard.agent.tools import AgentTools
 from agentguard.agent_client import urllib_send
+from agentguard.anchoring.base import Anchor
+from agentguard.anchoring.check import AnchorFindingKind
+from agentguard.anchoring.service import anchor_new_entries
 from agentguard.approvals.service import Verdict, sign_decision
 from agentguard.audit.query import MAX_PAGE, read_entries
 from agentguard.audit.verifier import AuditReport
 from agentguard.config import Settings
 from agentguard.core.canonical import canonical_json
-from agentguard.core.hashchain import AuditEntry
+from agentguard.core.hashchain import AuditEntry, build_entry
+from agentguard.db.models import ActionRequest, AuditLogEntry
 from agentguard.demo import harness
 from agentguard.demo.harness import Checks, DemoWorld, Out
 from agentguard.demo.merchant import merchant_app
@@ -47,6 +51,8 @@ class DemoSetup:
     max_turns: int = DEFAULT_MAX_TURNS
     # The database owner's login. Only the tampering scenario uses it, to play an insider.
     owner_engine: Engine | None = None
+    # The witness the log is anchored to (ANCHOR_TYPE); None if anchoring is off.
+    anchor: Anchor | None = None
 
 
 @dataclass(frozen=True)
@@ -307,14 +313,21 @@ REFUSE_TRIGGER = "audit_log_refuse_change"
 
 
 def tamper(setup: DemoSetup) -> bool:
-    """An insider edits one audit row directly in Postgres; the verifier catches it.
+    """An insider with the database owner's login edits the audit log, twice.
 
-    The scenario puts the row back at the end, so the log is valid again afterwards.
+    1. Crudely: one row rewritten. The hash chain breaks at that seq.
+    2. Carefully: the same row, with every later hash recomputed and the payment row
+       changed to match. The chain and the database checks pass; only the witness that
+       the log was anchored to notices (needs an anchor; skipped with ANCHOR_TYPE=none).
+
+    Everything is put back at the end, so the log is valid again afterwards. The anchor
+    made on the way is permanent, like any other, and matches the restored log.
     """
     out = setup.out
     owner = setup.owner_engine
     if owner is None:
         raise ValueError("the tampering scenario needs the database owner's login")
+    anchor = setup.anchor
 
     out("First, something worth hiding: the agent books its $30 ticket (scripted).")
     with running(setup) as run:
@@ -323,12 +336,22 @@ def tamper(setup: DemoSetup) -> bool:
         )
     entry = decided_entry(setup.factory, run.world.agent_id)
     out("")
+    if anchor is not None:
+        out(
+            "The log is anchored to the witness (in production: `agentguard anchor run --every N`):"
+        )
+        with setup.factory() as session:
+            anchored = anchor_new_entries(session, anchor)
+            session.commit()
+        if anchored is not None:
+            span = f"seq {anchored.from_seq}..{anchored.to_seq}"
+            out(f"  {span}, root {anchored.merkle_root[:16]}...")
     out("The audit log before anyone touches it:")
-    before = harness.show_verification(setup.engine, out)
+    before = harness.show_verification(setup.engine, out, anchor)
 
     out("")
     out(
-        f"An insider with the database owner's login goes after seq {entry.seq} "
+        f"Part 1. An insider with the database owner's login goes after seq {entry.seq} "
         f"({entry.event_type}):"
     )
     out(f"  {entry.payload_json}")
@@ -356,10 +379,17 @@ def tamper(setup: DemoSetup) -> bool:
         out("")
         out(f"Putting seq {entry.seq} back as it was, so this database stays valid:")
     after = harness.show_verification(setup.engine, out)
+
+    out("")
+    if anchor is None:
+        out("Part 2 (a careful insider who recomputes every hash) needs a witness to catch it;")
+        out("ANCHOR_TYPE=none, so it is skipped. Set ANCHOR_TYPE=local or rfc3161 to see it.")
+        careful = None
+    else:
+        careful = _careful_insider(setup, owner, anchor, entry, forged)
+
     out("")
     out("The gateway's own login cannot do any of this: it may only INSERT into the log.")
-    out("An owner could also recompute every hash after the edit; catching that needs the")
-    out("external anchoring of Phase 6.")
 
     out("")
     checks = Checks(out)
@@ -372,7 +402,135 @@ def tamper(setup: DemoSetup) -> bool:
         f"after the edit, the verifier reported the break at seq {entry.seq}",
     )
     checks.expect(after.ok, "with the row put back, the log verifies again")
+    if careful is not None:
+        blind, seen, restored = careful
+        checks.expect(
+            blind is not None and blind.ok,
+            "with every hash recomputed, the chain and database checks alone pass",
+        )
+        checks.expect(
+            seen is not None and _witness_caught(seen, entry.seq),
+            f"the witness caught the rewrite: the range holding seq {entry.seq} no longer "
+            "gives its anchored root",
+        )
+        checks.expect(restored.ok, "with everything put back, the log matches the witness again")
     return checks.failed == 0
+
+
+def _careful_insider(
+    setup: DemoSetup, owner: Engine, anchor: Anchor, entry: AuditEntry, forged: str
+) -> tuple[AuditReport | None, AuditReport | None, AuditReport]:
+    """Part 2: forge seq `entry.seq` again, but rebuild the chain after it and change the
+    payment row to match. Returns the report without the witness, with it, and after the
+    rows are put back."""
+    out = setup.out
+    action_id = uuid.UUID(json.loads(entry.payload_json)["action_id"])
+    saved = _save_from(owner, entry.seq, action_id)
+    blind: AuditReport | None = None
+    seen: AuditReport | None = None
+    out(
+        f"Part 2. A careful insider forges seq {entry.seq} the same way, then re-links and "
+        f"re-hashes the {len(saved.rows) - 1} entries after it, and changes the payment row "
+        "to $3.00 as well:"
+    )
+    try:
+        _rebuild_chain_from(owner, entry.seq, forged, action_id)
+        out("")
+        out("`agentguard audit verify` without a witness now sees nothing wrong:")
+        blind = harness.show_verification(setup.engine, out)
+        out("")
+        out(f"`agentguard audit verify` with the witness ({anchor.anchor_type}):")
+        seen = harness.show_verification(setup.engine, out, anchor)
+    finally:
+        _put_back(owner, saved)
+        out("")
+        out(f"Putting all {len(saved.rows)} rewritten entries and the payment row back:")
+    restored = harness.show_verification(setup.engine, out, anchor)
+    return blind, seen, restored
+
+
+def _witness_caught(report: AuditReport, seq: int) -> bool:
+    findings = report.anchors.findings if report.anchors else ()
+    return any(
+        f.kind is AnchorFindingKind.ROOT_MISMATCH
+        and f.from_seq is not None
+        and f.to_seq is not None
+        and f.from_seq <= seq <= f.to_seq
+        for f in findings
+    )
+
+
+@dataclass(frozen=True)
+class _Saved:
+    rows: list[AuditEntry]  # every entry from the forged seq on, as it was
+    action_id: uuid.UUID
+    amount_minor: int
+
+
+def _save_from(owner: Engine, seq: int, action_id: uuid.UUID) -> _Saved:
+    with Session(owner) as session:
+        rows = [
+            row.to_entry()
+            for row in session.scalars(
+                select(AuditLogEntry).where(AuditLogEntry.seq >= seq).order_by(AuditLogEntry.seq)
+            )
+        ]
+        amount = session.scalars(
+            select(ActionRequest.amount_minor).where(ActionRequest.id == action_id)
+        ).one()
+    return _Saved(rows, action_id, amount)
+
+
+def _rebuild_chain_from(owner: Engine, seq: int, forged: str, action_id: uuid.UUID) -> None:
+    """What a careful insider does: the forged payload at `seq`, every later entry re-linked
+    and re-hashed (so the chain verifies), and the payment row changed to the forged amount
+    (so the database matches the log)."""
+    with Session(owner) as session, session.begin():
+        previous_row = session.get(AuditLogEntry, seq - 1)
+        previous = previous_row.to_entry() if previous_row else None
+        rows = list(
+            session.scalars(
+                select(AuditLogEntry).where(AuditLogEntry.seq >= seq).order_by(AuditLogEntry.seq)
+            )
+        )
+        rebuilt: list[AuditEntry] = []
+        for row in rows:
+            payload = json.loads(forged if row.seq == seq else row.payload_json)
+            previous = build_entry(previous, row.created_at, row.event_type, row.actor, payload)
+            rebuilt.append(previous)
+        _write_entries(session, rebuilt)
+        session.execute(
+            update(ActionRequest)
+            .where(ActionRequest.id == action_id)
+            .values(amount_minor=json.loads(forged)["amount_minor"])
+        )
+
+
+def _put_back(owner: Engine, saved: _Saved) -> None:
+    with Session(owner) as session, session.begin():
+        _write_entries(session, saved.rows)
+        session.execute(
+            update(ActionRequest)
+            .where(ActionRequest.id == saved.action_id)
+            .values(amount_minor=saved.amount_minor)
+        )
+
+
+def _write_entries(session: Session, entries: list[AuditEntry]) -> None:
+    """Overwrite stored entries, with the append-only trigger off for this transaction."""
+    session.execute(text(f"ALTER TABLE audit_log DISABLE TRIGGER {REFUSE_TRIGGER}"))
+    for entry in entries:
+        session.execute(
+            update(AuditLogEntry)
+            .where(AuditLogEntry.seq == entry.seq)
+            .values(
+                payload_json=entry.payload_json,
+                payload_hash=entry.payload_hash,
+                prev_hash=entry.prev_hash,
+                entry_hash=entry.entry_hash,
+            )
+        )
+    session.execute(text(f"ALTER TABLE audit_log ENABLE TRIGGER {REFUSE_TRIGGER}"))
 
 
 def decided_entry(factory: sessionmaker[Session], agent_id: uuid.UUID) -> AuditEntry:

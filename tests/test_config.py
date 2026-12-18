@@ -118,3 +118,13 @@ def test_unreadable_tsa_certificates(tmp_path: Path) -> None:
     )
     with pytest.raises(AnchorError, match="cannot read TSA certificates"):
         get_anchor(settings)
+
+
+def test_anchor_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANCHOR_EVERY_SECONDS", raising=False)
+    assert Settings(_env_file=None).anchor_every_seconds is None  # run once
+    monkeypatch.setenv("ANCHOR_EVERY_SECONDS", "300")
+    assert Settings(_env_file=None).anchor_every_seconds == 300
+    monkeypatch.setenv("ANCHOR_EVERY_SECONDS", "0")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

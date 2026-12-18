@@ -4,9 +4,11 @@ Like the live gateway tests, nothing here is rolled back: the gateway, the monit
 scenario each use their own connections and commit. Everything is deleted afterwards.
 """
 
+import dataclasses
 import datetime as dt
 import json
 from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from agentguard.agent.loop import ScriptedModel, ScriptedTurn
 from agentguard.agent_client import GatewayUnreachable, urllib_send
+from agentguard.anchoring.local_file import LocalFileAnchor
 from agentguard.audit.verifier import verify_database
 from agentguard.config import Settings
 from agentguard.db.models import (
@@ -270,3 +273,31 @@ def test_decided_entry_needs_a_payment(demo: tuple[DemoSetup, list[str]]) -> Non
     world = demo_world(setup.factory, now=dt.datetime.now(dt.UTC))
     with pytest.raises(LookupError):
         decided_entry(setup.factory, world.agent_id)
+
+
+@pytest.mark.db
+def test_tamper_with_a_witness_catches_the_careful_insider(
+    demo: tuple[DemoSetup, list[str]], app_engine: Engine, tmp_path: Path
+) -> None:
+    """The Phase 6 goal: a rewrite that recomputes every hash and fixes the payment row
+    passes the chain and the database checks; only the witness catches it."""
+    setup, lines = demo
+    witness = LocalFileAnchor(tmp_path / "anchors.jsonl")
+    assert SCENARIOS["tamper"](dataclasses.replace(setup, anchor=witness)) is True
+    text = "\n".join(lines)
+    assert "[FAIL]" not in text
+    assert "Part 2. A careful insider" in text
+    assert "Witness (local_file) DISAGREES: ROOT_MISMATCH" in text
+    assert "[PASS] with every hash recomputed, the chain and database checks alone pass" in text
+    report = verify_database(app_engine, witness)
+    assert report.ok  # every row really was put back, and still matches the anchor
+    assert report.anchors is not None and report.anchors.anchors_verified == 1
+
+
+@pytest.mark.db
+def test_tamper_without_a_witness_says_what_it_skipped(
+    demo: tuple[DemoSetup, list[str]],
+) -> None:
+    setup, lines = demo
+    assert SCENARIOS["tamper"](setup) is True
+    assert "ANCHOR_TYPE=none, so it is skipped" in "\n".join(lines)

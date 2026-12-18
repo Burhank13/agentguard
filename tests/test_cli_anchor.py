@@ -174,3 +174,65 @@ def test_long_refs_are_shortened_for_printing() -> None:
     label = cli._ref_label(token)
     assert label.startswith("token sha256:")
     assert label.endswith(f"({len(token)} chars)")
+
+
+# --- on a schedule -----------------------------------------------------------------------
+
+
+def stop_after(monkeypatch: pytest.MonkeyPatch, naps: int) -> list[int]:
+    """Replace the CLI's sleep: record each nap, Ctrl+C on the `naps`-th."""
+    taken: list[int] = []
+
+    def nap(seconds: int) -> None:
+        taken.append(seconds)
+        if len(taken) == naps:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_sleep", nap)
+    return taken
+
+
+def test_every_anchors_what_is_new_each_time(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit_events(engine, 3)
+    naps = stop_after(monkeypatch, 2)
+    result = run("anchor", "run", "--every", "30")
+    assert result.exit_code == 0, result.output
+    assert naps == [30, 30]
+    lines = result.output.splitlines()
+    assert lines[0] == "anchoring to local_file every 30s; Ctrl+C to stop"
+    assert "anchored seq 1..3" in lines[1]
+    assert lines[2].endswith("nothing new to anchor")  # only its own event since
+    assert lines[3] == "stopped"
+
+
+def test_schedule_from_settings(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, witness_file: Path
+) -> None:
+    settings = Settings(anchor_type="local", anchor_file=witness_file, anchor_every_seconds=600)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    naps = stop_after(monkeypatch, 1)
+    assert run("anchor", "run").exit_code == 0
+    assert naps == [600]
+    # --once wins over the setting.
+    once = run("anchor", "run", "--once")
+    assert once.output == "nothing new to anchor\n"
+    assert naps == [600]
+
+
+def test_a_failed_run_does_not_end_the_schedule(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, witness_file: Path
+) -> None:
+    commit_events(engine, 5)
+    tamper_committed(engine, 3)
+    naps = stop_after(monkeypatch, 2)
+    result = run("anchor", "run", "--every", "5")
+    assert result.exit_code == 0
+    assert naps == [5, 5]  # it kept going
+    assert result.output.count("anchoring FAILED, retrying next time: refusing to anchor") == 2
+    assert not witness_file.exists()
+
+
+def test_every_must_be_positive() -> None:
+    assert run("anchor", "run", "--every", "0").exit_code == 2

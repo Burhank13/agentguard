@@ -1,6 +1,8 @@
 """`agentguard demo run`: choosing the model, exit codes and errors. No database needed:
 the scenario itself is replaced, so only the command's own logic runs."""
 
+from pathlib import Path
+
 import anthropic
 import pytest
 from pydantic import SecretStr
@@ -8,6 +10,8 @@ from typer.testing import CliRunner
 
 from agentguard import cli
 from agentguard.agent.loop import AnthropicModel, ScriptedModel
+from agentguard.anchoring.base import AnchorError
+from agentguard.anchoring.local_file import LocalFileAnchor
 from agentguard.config import Settings
 from agentguard.demo.scenarios import DemoSetup
 
@@ -70,3 +74,22 @@ def test_unscripted_uses_claude_with_the_configured_model() -> None:
     model = cli._demo_model(settings, scripted=False)(["ignored"])
     assert isinstance(model, AnthropicModel)
     assert model._model == "claude-opus-5-5"
+
+
+def test_the_configured_witness_is_handed_to_the_scenario(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = Settings(_env_file=None, anchor_type="local", anchor_file=tmp_path / "a.jsonl")
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    calls = use_scenario(monkeypatch, True)
+    assert runner.invoke(cli.app, ["demo", "run", "happy", "--scripted"]).exit_code == 0
+    anchor = calls[0].anchor
+    assert isinstance(anchor, LocalFileAnchor)
+    assert anchor.path == tmp_path / "a.jsonl"
+
+
+def test_anchoring_error_is_reported_plainly(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_scenario(monkeypatch, AnchorError("the TSA at https://tsa.example did not answer"))
+    result = runner.invoke(cli.app, ["demo", "run", "happy", "--scripted"])
+    assert result.exit_code == 1
+    assert "anchoring failed: the TSA at https://tsa.example did not answer" in result.output
