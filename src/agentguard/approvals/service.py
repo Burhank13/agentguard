@@ -219,7 +219,7 @@ def approve_and_pay(
     session.commit()
     if outcome.action.status != "approved":
         return outcome
-    result = spending.execute(session, adapter, outcome.action)
+    result = spending.execute(session, adapter, outcome.action, now=now)
     return Outcome(outcome.action, outcome.approval, result.detail)
 
 

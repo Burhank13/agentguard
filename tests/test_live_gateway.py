@@ -23,6 +23,7 @@ from typer.testing import CliRunner, Result
 
 from agentguard import cli, spending
 from agentguard.agent_client import GatewayClient, GatewayReply
+from agentguard.audit import events
 from agentguard.core.crypto import KeyPair, generate_keypair
 from agentguard.core.hashchain import verify_chain
 from agentguard.db.models import (
@@ -39,8 +40,10 @@ from agentguard.delegation.schema import DelegationPayload
 from agentguard.delegation.service import issue, sign_delegation
 from agentguard.gateway.actions import get_payment_adapter
 from agentguard.gateway.app import app
+from agentguard.monitor.breaker import freeze
 from agentguard.payments.mock import MockPaymentAdapter
 from tests.conftest import audit_events, wipe_audit_log
+from tests.payments.hooked import HookedAdapter
 
 pytestmark = pytest.mark.db
 
@@ -226,6 +229,82 @@ def test_parallel_requests_on_different_delegations_do_not_block_each_other(
         replies = list(pool.map(lambda w: pay_in_parallel(gateway_url, w, [6_000])[0], worlds))
     assert [reply.body["status"] for reply in replies] == ["executed", "executed"]
     assert len(adapter.payments) == 2
+
+
+# --- a freeze between hold and capture ---------------------------------------------------
+
+
+def freeze_committed(app_engine: Engine, world: LiveWorld) -> None:
+    """Freeze the agent from a separate connection, as the monitor or an operator would."""
+    with Session(app_engine) as session, session.begin():
+        freeze(
+            session,
+            world.agent.id,
+            reason="TEST",
+            actor=events.OPERATOR,
+            now=dt.datetime.now(dt.UTC),
+        )
+
+
+def pay_once(gateway_url: str, world: LiveWorld) -> GatewayReply:
+    return pay_in_parallel(gateway_url, world, [2_000])[0]
+
+
+def test_freeze_committed_after_the_hold_releases_it(
+    gateway_url: str,
+    adapter: MockPaymentAdapter,
+    make_world: Callable[..., LiveWorld],
+    app_engine: Engine,
+) -> None:
+    """The re-check reads the agent row afresh: it sees a freeze another transaction
+    committed after the decision, not the copy the request loaded at the start."""
+    world = make_world()
+    hooked = HookedAdapter(after_hold=lambda: freeze_committed(app_engine, world))
+    app.dependency_overrides[get_payment_adapter] = lambda: hooked
+
+    reply = pay_once(gateway_url, world)
+    assert (reply.body["status"], reply.body["detail"]) == (
+        "cancelled",
+        "hold released: AGENT_FROZEN",
+    )
+    assert hooked.payments[0].state == "released"
+
+
+def test_freeze_during_the_capture_waits_until_the_payment_is_recorded(
+    gateway_url: str,
+    adapter: MockPaymentAdapter,
+    make_world: Callable[..., LiveWorld],
+    app_engine: Engine,
+    engine: Engine,
+) -> None:
+    """Past the re-check the gateway holds the agent row (FOR SHARE) until it commits, so
+    a freeze cannot slip in between the check and the capture: it waits, then lands."""
+    world = make_world()
+    capturing, let_capture_finish = threading.Event(), threading.Event()
+
+    def stall_capture() -> None:
+        capturing.set()
+        assert let_capture_finish.wait(10)
+
+    hooked = HookedAdapter(before_capture=stall_capture)
+    app.dependency_overrides[get_payment_adapter] = lambda: hooked
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paying = pool.submit(pay_once, gateway_url, world)
+        assert capturing.wait(10)
+        freezing = pool.submit(freeze_committed, app_engine, world)
+        time.sleep(0.5)
+        assert not freezing.done()  # blocked on the agent row lock
+        let_capture_finish.set()
+        reply = paying.result(timeout=10)
+        freezing.result(timeout=10)  # and then it goes through
+
+    assert reply.body["status"] == "executed"
+    assert hooked.payments[0].state == "captured"
+    with Session(engine) as session:
+        assert session.get_one(Agent, world.agent.id).status == "frozen"
+        logged = [event for event, _, _ in audit_events(session)]
+    assert logged.index("action.executed") < logged.index("agent.frozen")
 
 
 # --- the scripted client -----------------------------------------------------------------

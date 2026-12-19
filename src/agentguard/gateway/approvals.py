@@ -61,7 +61,7 @@ class PendingView(BaseModel):
 
 class DecisionView(BaseModel):
     id: uuid.UUID
-    status: str  # executed / failed after an approval, rejected otherwise
+    status: str  # executed / failed / cancelled after an approval, rejected otherwise
     decided_by: str
     reason: str | None  # why the gateway rejected it, e.g. EXPIRED or OVER_CAP
     detail: str

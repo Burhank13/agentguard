@@ -68,7 +68,8 @@ def pay(
 ) -> PayResponse:
     """Decide one payment and, if it is allowed, make it.
 
-    200 with the decision (executed, failed or denied), or 202 when it waits for a human.
+    200 with the decision (executed, failed, cancelled or denied), or 202 when it waits
+    for a human.
     """
     try:
         # Parse the exact bytes that were signed, never a second read of the request.
@@ -86,7 +87,7 @@ def pay(
     try:
         if action.status == "allowed":
             try:
-                detail = spending.execute(session, adapter, action).detail
+                detail = spending.execute(session, adapter, action, now=now).detail
             except spending.PaymentOutcomeUnknown:
                 raise HTTPException(
                     status.HTTP_502_BAD_GATEWAY,

@@ -5,14 +5,16 @@ human is checked and paid exactly the way an allowed one is:
 
 1. `lock_delegation`: lock the delegation row, so parallel decisions take turns.
 2. `check`: verify the delegation, add up spend so far, apply the policy.
-3. `execute`: pay through the adapter (after the lock is released): hold the money, then
-   take it, and record the outcome.
+3. `execute`: pay through the adapter (after the lock is released): hold the money,
+   `recheck` the agent and delegation, then take it (or release the hold), and record
+   the outcome.
 
 None of these commit, except `execute`, which must commit around the payment call.
 """
 
 import datetime as dt
 import uuid
+from collections.abc import Callable
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
@@ -142,32 +144,109 @@ def spend_so_far(
     return int(session.scalar(query) or 0)  # SUM of a BIGINT comes back as a Decimal
 
 
-def execute(session: Session, adapter: PaymentAdapter, action: ActionRequest) -> PaymentResult:
-    """Pay an allowed or approved request and record the outcome, then commit.
+def execute(
+    session: Session, adapter: PaymentAdapter, action: ActionRequest, *, now: dt.datetime
+) -> PaymentResult:
+    """Pay an allowed or approved request: hold, re-check, then capture or release. Commits.
 
     Call only after committing the decision, so the delegation lock is not held while
-    the provider is being called.
+    the provider is asked for the hold.
+
+    Between the hold and the capture, `recheck` locks the agent and delegation rows
+    (FOR SHARE) and looks again: if the agent was frozen or the delegation stopped being
+    valid since the decision, the hold is released and the request ends `cancelled`.
+    The locks are held through the capture until the final commit, so a freeze or a
+    revocation either lands before the re-check (and stops the payment) or waits until
+    the payment is recorded; never in between. The cost: they wait for one capture call,
+    and so does the next decision on the same delegation.
+
+    The result's `detail` says what happened, also for a cancelled payment, whose result
+    has `succeeded=False` and the released hold's reference.
     """
     if action.status not in ("allowed", "approved"):
         raise ValueError(f"action {action.id} is {action.status}, not ready to pay")
     ref = str(action.id)
-    try:
-        result = adapter.authorize(
+
+    held = _ask_provider(
+        session,
+        action,
+        lambda: adapter.authorize(
             merchant=action.merchant,
             amount_minor=action.amount_minor,
             currency=action.currency,
             ref=ref,
-        )
-        if result.succeeded:
-            result = adapter.capture(ref)
+        ),
+    )
+    if not held.succeeded:
+        return _record_payment(session, action, held)
+
+    stop = recheck(session, action, now=now)
+    if stop is not None:
+        _ask_provider(session, action, lambda: adapter.release(ref))
+        action.status = "cancelled"
+        action.payment_ref = held.reference
+        session.flush()
+        events.action_cancelled(session, action, reason=stop)
+        session.commit()
+        return PaymentResult(False, held.reference, f"hold released: {stop}")
+
+    return _record_payment(
+        session, action, _ask_provider(session, action, lambda: adapter.capture(ref))
+    )
+
+
+def recheck(session: Session, action: ActionRequest, *, now: dt.datetime) -> str | None:
+    """Why the held payment must not be taken now, or None if it may.
+
+    Locks the agent row, then the delegation row, FOR SHARE until the caller commits:
+    a freeze or revocation (which take these rows FOR UPDATE) waits until then. Agent
+    before delegation, audit lock after both: no other path takes them the other way.
+
+    `now` is the decision's time. What can change in the short gap is the rows, not the
+    rules, so the delegation is held to the same time window it was decided under.
+    """
+    agent = session.scalars(
+        select(Agent)
+        .where(Agent.id == action.agent_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    ).one()  # the FK guarantees it exists
+    if agent.status == "frozen":
+        return "AGENT_FROZEN"
+
+    if action.delegation_id is None:  # an allowed request always has one; be safe
+        return "DELEGATION_NOT_FOUND"
+    session.scalars(
+        select(Delegation)
+        .where(Delegation.id == action.delegation_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    ).one()  # refreshes the row verify_delegation reads next
+    verification = verify_delegation(session, action.delegation_id, now=now)
+    if verification.problem is not None:
+        return f"DELEGATION_{verification.problem}"
+    return None
+
+
+def _ask_provider[T](session: Session, action: ActionRequest, call: Callable[[], T]) -> T:
+    """Make one call to the payment adapter. If it raises, the outcome is unknown.
+
+    Then the money may or may not have moved (or still be held). Leave the status as it
+    is, so it keeps counting toward the cap, to be settled later by asking the provider
+    about this ref. Never retry here with a new ref: that could pay twice.
+    """
+    try:
+        return call()
     except Exception:
-        # The outcome is unknown: the money may or may not have moved. Leave the status as
-        # it is, so it keeps counting toward the cap, to be settled later by asking the
-        # provider about this ref. Never retry here with a new ref: that could pay twice.
         events.action_outcome_unknown(session, action)
         session.commit()
         raise PaymentOutcomeUnknown(action) from None
 
+
+def _record_payment(
+    session: Session, action: ActionRequest, result: PaymentResult
+) -> PaymentResult:
+    """Record the provider's final answer (executed or failed), then commit."""
     action.status = "executed" if result.succeeded else "failed"
     action.payment_ref = result.reference
     session.flush()
