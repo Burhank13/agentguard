@@ -47,6 +47,32 @@ def test_payment_event_needs_a_payment_outcome(app_session: Session, status: str
         events.action_paid(app_session, action)
 
 
+@pytest.mark.parametrize("status", ["allowed", "approved", "executed", "failed"])
+def test_cancel_event_needs_a_cancelled_request(app_session: Session, status: str) -> None:
+    action = ActionRequest(id=uuid.uuid4(), agent_id=uuid.uuid4(), status=status)
+    with pytest.raises(ValueError, match="not cancelled"):
+        events.action_cancelled(app_session, action, reason="AGENT_FROZEN")
+
+
+def test_cancel_is_not_a_payment_outcome(app_session: Session) -> None:
+    """A released hold has its own event; `action_paid` must not log it as a payment."""
+    action = ActionRequest(id=uuid.uuid4(), agent_id=uuid.uuid4(), status="cancelled")
+    with pytest.raises(ValueError, match="no payment outcome"):
+        events.action_paid(app_session, action)
+
+
+def test_cancel_event_payload(app_session: Session) -> None:
+    action = ActionRequest(
+        id=uuid.uuid4(), agent_id=uuid.uuid4(), status="cancelled", payment_ref="mock_abc"
+    )
+    events.action_cancelled(app_session, action, reason="AGENT_FROZEN")
+    assert audit_events(app_session)[-1] == (
+        "action.cancelled",
+        "gateway",
+        {"action_id": str(action.id), "payment_ref": "mock_abc", "reason": "AGENT_FROZEN"},
+    )
+
+
 def test_actor_names() -> None:
     some_id = uuid.UUID("0b5e7c1e-8a52-4b0e-9a3c-6f1d2e3a4b5c")
     assert events.principal_actor(some_id) == f"principal:{some_id}"

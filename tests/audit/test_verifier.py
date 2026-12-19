@@ -364,6 +364,44 @@ def test_changed_payment_outcome_is_reported(db_session: Session, world: World) 
     assert finding.seq == seq_of(db_session, "action.executed")
 
 
+def test_cancelled_payment_verifies(db_session: Session, world: World) -> None:
+    record_payment(db_session, world.delegation, "cancelled")
+    report = verify_log(db_session)
+    assert report.ok, report.findings
+
+
+def test_cancelled_payment_rewritten_as_executed_is_reported(
+    db_session: Session, world: World
+) -> None:
+    """Claiming a released hold was paid (e.g. to hide a refund owed) shows in the check."""
+    cancelled = record_payment(db_session, world.delegation, "cancelled")
+    tamper(
+        db_session,
+        "UPDATE action_requests SET status = 'executed' WHERE id = :id",
+        bypass="action_requests.action_requests_check_status",
+        id=cancelled.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert (finding.kind, finding.subject) == (FindingKind.ROW_CHANGED, f"action:{cancelled.id}")
+    assert finding.detail == "differs from log: status"
+    assert finding.seq == seq_of(db_session, "action.cancelled")
+
+
+def test_executed_payment_rewritten_as_cancelled_is_reported(
+    db_session: Session, world: World
+) -> None:
+    """The other way round: hiding a payment that did happen."""
+    tamper(
+        db_session,
+        "UPDATE action_requests SET status = 'cancelled' WHERE id = :id",
+        bypass="action_requests.action_requests_check_status",
+        id=world.paid.id,
+    )
+    finding = only_finding(verify_log(db_session))
+    assert finding.detail == "differs from log: status"
+    assert finding.seq == seq_of(db_session, "action.executed")
+
+
 def test_unlogged_principal_is_reported(db_session: Session, world: World) -> None:
     sneaky = Principal(name="Mallory", public_key=generate_keypair().public_key)
     db_session.add(sneaky)

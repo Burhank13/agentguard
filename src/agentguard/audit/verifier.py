@@ -124,6 +124,7 @@ _SUBJECT_FIELD = {
     EventType.ACTION_REJECTED: "action_id",
     EventType.ACTION_EXECUTED: "action_id",
     EventType.ACTION_FAILED: "action_id",
+    EventType.ACTION_CANCELLED: "action_id",
     EventType.ACTION_OUTCOME_UNKNOWN: "action_id",
 }
 
@@ -284,6 +285,7 @@ _DECISIONS = {
 _OUTCOMES = {
     EventType.ACTION_EXECUTED: "executed",
     EventType.ACTION_FAILED: "failed",
+    EventType.ACTION_CANCELLED: "cancelled",  # the released hold's ref, like a payment's
 }
 
 

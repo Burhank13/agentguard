@@ -33,7 +33,8 @@ from agentguard.payments.base import PaymentAdapter, PaymentResult
 
 # Requests that use up part of the cap: paid, being paid, or approved and about to be.
 # Pending requests count too, but only until they expire (see `spend_so_far`).
-# Denied, rejected and failed requests moved no money and do not count.
+# Denied, rejected, failed and cancelled (hold released) requests moved no money and do
+# not count.
 RESERVING_STATUSES = ("allowed", "approved", "executed")
 
 

@@ -43,7 +43,7 @@ SIGNATURE_LENGTH = 86
 REQUEST_NONCE_LENGTH = 86
 
 # The life of a payment request. The first three are where a request starts; the database
-# only allows the moves listed in migration 0004 and never changes a final status.
+# only allows the moves listed in migrations 0004 and 0010 and never changes a final status.
 ACTION_STATUSES = (
     "allowed",
     "denied",
@@ -52,7 +52,10 @@ ACTION_STATUSES = (
     "rejected",
     "executed",
     "failed",
+    "cancelled",  # held, then released by the gateway's last check: no money taken
 )
+# Statuses the payment provider has answered for, so they carry its reference.
+PAID_STATUSES = ("executed", "failed", "cancelled")
 
 
 def _sql_list(values: tuple[str, ...]) -> str:
@@ -172,7 +175,7 @@ class ActionRequest(Base):
         CheckConstraint("char_length(currency) = 3", name="currency_length"),
         CheckConstraint(f"status IN ({_sql_list(ACTION_STATUSES)})", name="status"),
         CheckConstraint(
-            "payment_ref IS NULL OR status IN ('executed', 'failed')",
+            f"payment_ref IS NULL OR status IN ({_sql_list(PAID_STATUSES)})",
             name="payment_ref_after_payment",
         ),
         # Spend so far: sum one delegation's payments since the start of its period.
@@ -197,7 +200,8 @@ class ActionRequest(Base):
     purpose: Mapped[str] = mapped_column(String(50))
     status: Mapped[str] = mapped_column(String(20))
     decision_reason: Mapped[str] = mapped_column(String(30))
-    # The payment provider's id for the attempt; set once, when the payment finishes.
+    # The payment provider's id for the attempt; set once, when the payment finishes
+    # (executed, failed, or cancelled: the hold that was released).
     payment_ref: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[dt.datetime] = _created_at()
 

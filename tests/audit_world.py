@@ -58,7 +58,10 @@ def record_payment(session: Session, delegation: Delegation, outcome: str | None
     else:
         action.status, action.payment_ref = outcome, f"mock_{action.id.hex[:8]}"
         session.flush()
-        events.action_paid(session, action)
+        if outcome == "cancelled":
+            events.action_cancelled(session, action, reason="AGENT_FROZEN")
+        else:
+            events.action_paid(session, action)
     return action
 
 

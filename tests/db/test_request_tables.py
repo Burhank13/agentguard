@@ -167,7 +167,9 @@ def test_request_check_constraints(
         add_request(app_session, make_delegation(app_session), **overrides)
 
 
-@pytest.mark.parametrize("status", ["approved", "rejected", "executed", "failed", "paid"])
+@pytest.mark.parametrize(
+    "status", ["approved", "rejected", "executed", "failed", "cancelled", "paid"]
+)
 def test_request_cannot_start_in_a_later_status(app_session: Session, status: str) -> None:
     # e.g. recording a payment as already approved without any approval step. The trigger
     # runs before the CHECK constraint, so an unknown status is reported here too.
@@ -188,6 +190,8 @@ def test_request_cannot_start_in_a_later_status(app_session: Session, status: st
         ["pending_approval", "approved", "executed"],
         ["pending_approval", "approved", "failed"],
         ["pending_approval", "rejected"],
+        ["allowed", "cancelled"],  # held, then released by the last check
+        ["pending_approval", "approved", "cancelled"],
     ],
 )
 def test_allowed_status_moves(app_session: Session, path: list[str]) -> None:
@@ -208,6 +212,13 @@ def test_allowed_status_moves(app_session: Session, path: list[str]) -> None:
         ["allowed", "executed", "failed"],  # a payment that happened stays happened
         ["allowed", "failed", "executed"],
         ["allowed", "executed", "allowed"],
+        ["denied", "cancelled"],  # only a payment being made can be cancelled
+        ["pending_approval", "cancelled"],  # that is what rejected is for
+        ["pending_approval", "rejected", "cancelled"],
+        ["allowed", "executed", "cancelled"],  # too late: the money was taken
+        ["allowed", "failed", "cancelled"],
+        ["allowed", "cancelled", "executed"],  # a released hold cannot be paid after all
+        ["allowed", "cancelled", "allowed"],
     ],
 )
 @pytest.mark.parametrize("session_fixture", ["app_session", "db_session"])
@@ -261,7 +272,7 @@ def finish(session: Session, row: ActionRequest, status: str, payment_ref: str |
     )
 
 
-@pytest.mark.parametrize("status", ["executed", "failed"])
+@pytest.mark.parametrize("status", ["executed", "failed", "cancelled"])
 def test_app_login_records_the_payment_reference(app_session: Session, status: str) -> None:
     row = add_request(app_session, make_delegation(app_session))
     finish(app_session, row, status, "mock_abc")

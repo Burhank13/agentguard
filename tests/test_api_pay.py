@@ -407,7 +407,13 @@ def test_capture_timeout_after_a_hold_is_an_unknown_outcome(
 # --- spending periods --------------------------------------------------------------------
 
 
-def add_executed(session: Session, world: World, amount_minor: int, at: dt.datetime) -> None:
+def add_executed(
+    session: Session,
+    world: World,
+    amount_minor: int,
+    at: dt.datetime,
+    status: str = "executed",
+) -> None:
     row = ActionRequest(
         agent_id=world.agent.id,
         delegation_id=world.delegation.id,
@@ -421,9 +427,18 @@ def add_executed(session: Session, world: World, amount_minor: int, at: dt.datet
     )
     session.add(row)
     session.flush()
-    row.status = "executed"
+    row.status = status
     row.payment_ref = "mock_earlier"
     session.flush()
+
+
+def test_cancelled_request_does_not_count_toward_the_cap(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    """The hold was released, so no money moved: the whole cap is still there."""
+    add_executed(app_session, world, 9_000, WEEK_START, status="cancelled")
+    for _ in range(2):  # 2 x 5,000 (the approval threshold) = the whole 10,000 cap
+        assert decided(pay(client, world, clock, amount_minor=5_000))["status"] == "executed"
 
 
 def test_spending_last_week_does_not_count(

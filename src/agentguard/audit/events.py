@@ -54,6 +54,7 @@ class EventType(StrEnum):
     ACTION_REJECTED = "action.rejected"
     ACTION_EXECUTED = "action.executed"
     ACTION_FAILED = "action.failed"
+    ACTION_CANCELLED = "action.cancelled"
     ACTION_OUTCOME_UNKNOWN = "action.outcome_unknown"
 
 
@@ -229,6 +230,21 @@ def action_paid(session: Session, action: ActionRequest) -> AuditLogEntry:
         event,
         GATEWAY,
         {"action_id": str(action.id), "payment_ref": action.payment_ref},
+    )
+
+
+def action_cancelled(session: Session, action: ActionRequest, *, reason: str) -> AuditLogEntry:
+    """The gateway released the hold instead of capturing it: no money was taken.
+
+    `reason` is the check that failed just before the capture (e.g. the agent was frozen).
+    """
+    if action.status != "cancelled":
+        raise ValueError(f"action {action.id} is not cancelled (status {action.status})")
+    return append(
+        session,
+        EventType.ACTION_CANCELLED,
+        GATEWAY,
+        {"action_id": str(action.id), "payment_ref": action.payment_ref, "reason": reason},
     )
 
 
