@@ -52,7 +52,7 @@ def test_hold_then_capture(adapter: StripeTestAdapter, payment: dict[str, Any]) 
         2_000,
         "usd",
     )
-    assert dict(on_stripe.metadata) == {
+    assert on_stripe.metadata.to_dict() == {
         "agentguard_ref": payment["ref"],
         "merchant": "trains.example",
     }

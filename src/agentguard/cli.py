@@ -529,6 +529,8 @@ def demo_run(
         anchor=_anchor_or_none(),  # `tamper` anchors the log, then attacks it
     )
     typer.echo(f"Scenario: {scenario} ({'scripted agent' if scripted else settings.agent_model})")
+    payments = "Stripe test mode" if settings.payment_adapter == "stripe_test" else "mock"
+    typer.echo(f"Payments: {payments} (PAYMENT_ADAPTER={settings.payment_adapter})")
     try:
         passed = run(setup)
     except anthropic.AnthropicError as exc:

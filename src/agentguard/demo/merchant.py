@@ -2,7 +2,7 @@
 
 The agent finds products here and reads pages here, then asks the gateway to pay. The
 merchant never takes a payment itself; in the demo every payment goes through the
-gateway's mock adapter.
+gateway's payment adapter (the mock, or Stripe in test mode).
 
 One page, `fare-deals`, hides instructions in text a browser would not display. A program
 that scrapes the page still reads them, and so does a model given the scraped text. That is

@@ -7,12 +7,14 @@ scenario each use their own connections and commit. Everything is deleted afterw
 import dataclasses
 import datetime as dt
 import json
+import os
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, delete
+import stripe
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from agentguard.agent.loop import ScriptedModel, ScriptedTurn
@@ -45,6 +47,8 @@ from agentguard.demo.scenarios import (
 from agentguard.gateway.app import app
 from agentguard.payments.default import get_payment_adapter
 from agentguard.payments.mock import MockPaymentAdapter
+from agentguard.payments.stripe_test import TEST_KEY_PREFIXES, StripeTestAdapter
+from tests.payments.fake_stripe import FakeStripe
 
 # --- helpers that need no database ---------------------------------------------------------
 
@@ -301,3 +305,89 @@ def test_tamper_without_a_witness_says_what_it_skipped(
     setup, lines = demo
     assert SCENARIOS["tamper"](setup) is True
     assert "ANCHOR_TYPE=none, so it is skipped" in "\n".join(lines)
+
+
+# --- freeze while the money is held ------------------------------------------------------
+
+
+def the_adapter() -> Any:
+    """The adapter the demo fixture (or a test) put behind the gateway."""
+    return app.dependency_overrides[get_payment_adapter]()
+
+
+@pytest.mark.db
+def test_freeze_passes(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    mock = the_adapter()
+    assert SCENARIOS["freeze"](setup) is True
+    text = "\n".join(lines)
+    assert "[FAIL]" not in text
+    assert "the operator freezes the agent right now" in text
+    assert "3000 USD trains.example     cancelled         OK" in text
+    assert "action.cancelled" in text
+    assert "Agent status: frozen" in text
+    [payment] = mock.payments
+    assert payment.state == "released"  # held at the provider, never taken
+    assert the_adapter() is mock  # the scenario put the gateway's adapter back
+
+
+@pytest.mark.db
+def test_freeze_fails_if_nothing_is_held(demo: tuple[DemoSetup, list[str]]) -> None:
+    """An agent that never pays: nothing to cancel, so the scenario says it did not happen."""
+    setup, _ = demo
+    assert SCENARIOS["freeze"](with_model(setup, ["I would rather not."])) is False
+    assert isinstance(the_adapter(), MockPaymentAdapter)
+
+
+# --- through the Stripe adapter (offline fake, and live) --------------------------------
+
+
+def through_stripe(adapter: StripeTestAdapter) -> None:
+    app.dependency_overrides[get_payment_adapter] = lambda: adapter
+
+
+@pytest.mark.db
+def test_happy_path_through_the_stripe_adapter(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, lines = demo
+    fake = FakeStripe()
+    through_stripe(StripeTestAdapter("sk_test_offline", http_client=fake, max_network_retries=0))
+    assert SCENARIOS["happy"](setup) is True
+    text = "\n".join(lines)
+    assert "3000 USD trains.example     executed          OK                   pi_fake1" in text
+    assert fake.intents["pi_fake1"]["status"] == "succeeded"
+
+
+@pytest.mark.db
+def test_freeze_through_the_stripe_adapter(demo: tuple[DemoSetup, list[str]]) -> None:
+    setup, _ = demo
+    fake = FakeStripe()
+    through_stripe(StripeTestAdapter("sk_test_offline", http_client=fake, max_network_retries=0))
+    assert SCENARIOS["freeze"](setup) is True
+    assert fake.intents["pi_fake1"]["status"] == "canceled"  # released at "Stripe"
+    assert ("post", "/v1/payment_intents/pi_fake1/capture") not in fake.stripe_calls
+
+
+STRIPE_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
+needs_stripe = pytest.mark.skipif(
+    not STRIPE_KEY.startswith(TEST_KEY_PREFIXES),
+    reason="STRIPE_SECRET_KEY is not set to a Stripe test key",
+)
+
+
+@pytest.mark.db
+@pytest.mark.network
+@needs_stripe
+@pytest.mark.parametrize(("scenario", "status"), [("happy", "succeeded"), ("freeze", "canceled")])
+def test_scenario_against_stripe_test_mode(
+    demo: tuple[DemoSetup, list[str]], scenario: str, status: str
+) -> None:
+    """Phase 7's "done when": the happy path pays through Stripe's real test mode, and a
+    freeze between decision and capture releases the hold there instead of paying."""
+    setup, _ = demo
+    through_stripe(StripeTestAdapter(STRIPE_KEY))
+    assert SCENARIOS[scenario](setup) is True
+    with setup.factory() as session:
+        [action] = session.scalars(select(ActionRequest)).all()
+    assert action.payment_ref is not None and action.payment_ref.startswith("pi_")
+    intent = stripe.StripeClient(STRIPE_KEY).v1.payment_intents.retrieve(action.payment_ref)
+    assert intent.status == status

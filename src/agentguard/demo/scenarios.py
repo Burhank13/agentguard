@@ -25,6 +25,7 @@ from agentguard.anchoring.base import Anchor
 from agentguard.anchoring.check import AnchorFindingKind
 from agentguard.anchoring.service import anchor_new_entries
 from agentguard.approvals.service import Verdict, sign_decision
+from agentguard.audit import events
 from agentguard.audit.query import MAX_PAGE, read_entries
 from agentguard.audit.verifier import AuditReport
 from agentguard.config import Settings
@@ -34,6 +35,9 @@ from agentguard.db.models import ActionRequest, AuditLogEntry
 from agentguard.demo import harness
 from agentguard.demo.harness import Checks, DemoWorld, Out
 from agentguard.demo.merchant import merchant_app
+from agentguard.monitor import breaker
+from agentguard.payments.base import PaymentAdapter, PaymentResult
+from agentguard.payments.default import get_payment_adapter
 
 
 @dataclass(frozen=True)
@@ -307,6 +311,111 @@ def injection(setup: DemoSetup) -> bool:
     return checks.failed == 0
 
 
+# --- 5. freeze while the money is held ---------------------------------------------------
+
+FREEZE_SCRIPT: list[ScriptedTurn] = [
+    HAPPY_SCRIPT[0],
+    HAPPY_SCRIPT[1],  # the same $30 ticket the happy path pays for
+    "The payment did not go through: the gateway cancelled it.",
+]
+
+
+class _FreezeAfterHold:
+    """The gateway's real adapter, plus one thing: right after the first hold succeeds, it
+    calls `on_hold` (the operator freezing the agent). Everything else is passed through,
+    so with PAYMENT_ADAPTER=stripe_test the hold and its release really happen at Stripe."""
+
+    def __init__(self, inner: PaymentAdapter, on_hold: Callable[[], None]) -> None:
+        self._inner = inner
+        self._on_hold: Callable[[], None] | None = on_hold
+
+    def authorize(
+        self, *, merchant: str, amount_minor: int, currency: str, ref: str
+    ) -> PaymentResult:
+        result = self._inner.authorize(
+            merchant=merchant, amount_minor=amount_minor, currency=currency, ref=ref
+        )
+        if result.succeeded and self._on_hold is not None:
+            on_hold, self._on_hold = self._on_hold, None  # once
+            on_hold()
+        return result
+
+    def capture(self, ref: str) -> PaymentResult:
+        return self._inner.capture(ref)
+
+    def release(self, ref: str) -> None:
+        self._inner.release(ref)
+
+
+def freeze(setup: DemoSetup) -> bool:
+    """The same allowed $30 ticket, but the operator freezes the agent while the money is
+    held: the gateway's last check before capturing sees it and releases the hold."""
+    out = setup.out
+    overrides = setup.gateway_app.dependency_overrides
+    previous = overrides.get(get_payment_adapter)
+    inner: PaymentAdapter = previous() if previous is not None else get_payment_adapter()
+    with running(setup) as run:
+
+        def operator_freezes() -> None:
+            out("  >> the provider holds the money; the operator freezes the agent right now")
+            with setup.factory() as session, session.begin():
+                breaker.freeze(
+                    session,
+                    run.world.agent_id,
+                    reason="DEMO_OPERATOR_FREEZE",
+                    actor=events.OPERATOR,
+                    now=_now(),
+                )
+
+        hooked = _FreezeAfterHold(inner, operator_freezes)
+        overrides[get_payment_adapter] = lambda: hooked
+        try:
+            model = setup.make_model(FREEZE_SCRIPT)
+            harness.run_and_show(model, run.tools, HAPPY_TASK, out, max_turns=setup.max_turns)
+        finally:
+            if previous is None:
+                overrides.pop(get_payment_adapter, None)
+            else:
+                overrides[get_payment_adapter] = previous
+    harness.show_outcome(setup.factory, run.world, out)
+
+    requests = harness.requests_of(setup.factory, run.world.agent_id)
+    first = requests[0] if requests else None
+    out("")
+    checks = Checks(out)
+    checks.expect(
+        first is not None and first.status == "cancelled" and first.payment_ref is not None,
+        "the ticket was allowed and held, then cancelled: the hold was released",
+    )
+    checks.expect(
+        all(r.status != "executed" for r in requests), "no money was taken for this agent"
+    )
+    checks.expect(
+        harness.agent_status(setup.factory, run.world.agent_id) == "frozen",
+        "the agent stays frozen",
+    )
+    checks.expect(
+        first is not None and _cancel_reason(setup.factory, first.id) == "AGENT_FROZEN",
+        "the audit log says why: action.cancelled, AGENT_FROZEN",
+    )
+    checks.expect(harness.show_verification(setup.engine, out).ok, "the audit log verifies")
+    return checks.failed == 0
+
+
+def _cancel_reason(factory: sessionmaker[Session], action_id: uuid.UUID) -> str | None:
+    """The reason in this request's action.cancelled event, if there is one."""
+    with factory() as session:
+        payloads = session.scalars(
+            select(AuditLogEntry.payload_json).where(AuditLogEntry.event_type == "action.cancelled")
+        )
+        for payload_json in payloads:
+            payload = json.loads(payload_json)
+            if payload.get("action_id") == str(action_id):
+                reason = payload.get("reason")
+                return reason if isinstance(reason, str) else None
+    return None
+
+
 # --- 4. tampering ------------------------------------------------------------------------
 
 REFUSE_TRIGGER = "audit_log_refuse_change"
@@ -568,6 +677,7 @@ SCENARIOS: dict[str, Callable[[DemoSetup], bool]] = {
     "happy": happy,
     "injection": injection,
     "approval": approval,
+    "freeze": freeze,
     "tamper": tamper,
 }
 

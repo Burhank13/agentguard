@@ -38,6 +38,7 @@ class FakeStripe(stripe.HTTPClient):
     calls: list[Call] = field(default_factory=list)
     down: int = 0  # the next this-many calls fail to connect
     server_error: bool = False  # answer every call with a 500
+    needs_action: bool = False  # new intents want 3-D Secure (status requires_action)
     _saved: dict[str, tuple[dict[str, str], Response]] = field(default_factory=dict)
 
     name = "fake"
@@ -101,7 +102,7 @@ class FakeStripe(stripe.HTTPClient):
         action = parts[3]
         allowed = {
             "capture": ("requires_capture",),
-            "cancel": ("requires_capture", "requires_payment_method"),
+            "cancel": ("requires_capture", "requires_payment_method", "requires_action"),
         }
         if intent["status"] not in allowed[action]:
             return _error(
@@ -115,6 +116,9 @@ class FakeStripe(stripe.HTTPClient):
 
     def _create(self, params: dict[str, str]) -> Response:
         intent_id = f"pi_fake{len(self.intents) + 1}"
+        if "error_on_requires_action" in params and "automatic_payment_methods[enabled]" in params:
+            # Real Stripe refuses this combination (found against test mode, 2026-12-20).
+            return _error(400, "invalid_request_error", "error_on_requires_action can't be used")
         declined = params["payment_method"] == DECLINING_CARD
         intent = {
             "id": intent_id,
@@ -122,7 +126,11 @@ class FakeStripe(stripe.HTTPClient):
             "amount": int(params["amount"]),
             "currency": params["currency"],
             "capture_method": params["capture_method"],
-            "status": "requires_payment_method" if declined else "requires_capture",
+            "status": "requires_payment_method"
+            if declined
+            else "requires_action"
+            if self.needs_action
+            else "requires_capture",
             "metadata": {k[9:-1]: v for k, v in params.items() if k.startswith("metadata[")},
         }
         self.intents[intent_id] = intent

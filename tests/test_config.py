@@ -1,4 +1,5 @@
 import datetime as dt
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,10 @@ from agentguard.anchoring.base import AnchorError
 from agentguard.anchoring.factory import get_anchor
 from agentguard.anchoring.local_file import LocalFileAnchor
 from agentguard.anchoring.timestamp import TimestampAnchor
-from agentguard.config import Settings
+from agentguard.config import Settings, get_settings
+from agentguard.payments.default import get_payment_adapter
+from agentguard.payments.mock import MockPaymentAdapter
+from agentguard.payments.stripe_test import StripeTestAdapter
 
 
 def test_database_url_read_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,3 +132,88 @@ def test_anchor_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANCHOR_EVERY_SECONDS", "0")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+# --- payments ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fresh_adapter() -> Iterator[None]:
+    """`get_settings` and `get_payment_adapter` are cached per process: start and end clean."""
+    get_settings.cache_clear()
+    get_payment_adapter.cache_clear()
+    yield
+    get_settings.cache_clear()
+    get_payment_adapter.cache_clear()
+
+
+def test_payments_default_to_the_mock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PAYMENT_ADAPTER", raising=False)
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    settings = Settings(_env_file=None)
+    assert (settings.payment_adapter, settings.stripe_secret_key) == ("mock", None)
+
+
+@pytest.mark.parametrize("key", ["sk_test_abc", "rk_test_abc"])
+def test_stripe_test_with_a_test_key(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    monkeypatch.setenv("PAYMENT_ADAPTER", "stripe_test")
+    monkeypatch.setenv("STRIPE_SECRET_KEY", key)
+    settings = Settings(_env_file=None)
+    assert settings.stripe_secret_key is not None
+    assert settings.stripe_secret_key.get_secret_value() == key
+    assert key not in repr(settings)  # SecretStr: never printed
+
+
+@pytest.mark.parametrize("key", [None, "", "sk_live_abc123", "pk_test_abc", "rk_live_abc123"])
+def test_stripe_test_refuses_anything_but_a_test_key(
+    monkeypatch: pytest.MonkeyPatch, key: str | None
+) -> None:
+    monkeypatch.setenv("PAYMENT_ADAPTER", "stripe_test")
+    if key is None:
+        monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    else:
+        monkeypatch.setenv("STRIPE_SECRET_KEY", key)
+    with pytest.raises(ValidationError, match="test-mode key") as caught:
+        Settings(_env_file=None)
+    if key:
+        assert key not in str(caught.value)
+
+
+def test_a_live_key_is_ignored_while_payments_use_the_mock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only checked when Stripe is selected; the mock never reads it."""
+    monkeypatch.setenv("PAYMENT_ADAPTER", "mock")
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_live_abc123")
+    assert Settings(_env_file=None).payment_adapter == "mock"
+
+
+@pytest.mark.parametrize("value", ["stripe", "stripe_live", "MOCK", ""])
+def test_unknown_payment_adapter_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("PAYMENT_ADAPTER", value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+@pytest.mark.usefixtures("fresh_adapter")
+def test_factory_builds_the_mock_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PAYMENT_ADAPTER", "mock")
+    adapter = get_payment_adapter()
+    assert isinstance(adapter, MockPaymentAdapter)
+    assert get_payment_adapter() is adapter  # one per process
+
+
+@pytest.mark.usefixtures("fresh_adapter")
+def test_factory_builds_stripe_in_test_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PAYMENT_ADAPTER", "stripe_test")
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_abc")
+    assert isinstance(get_payment_adapter(), StripeTestAdapter)  # no call to Stripe yet
+
+
+def test_validation_errors_never_repeat_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any bad setting: the error names the problem, never the values (which hold secrets)."""
+    monkeypatch.setenv("APPROVAL_TTL_SECONDS", "-5")  # the error
+    monkeypatch.setenv("OPERATOR_TOKEN", "operator-secret-123")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:db-password-456@h/x")
+    with pytest.raises(ValidationError) as caught:
+        Settings(_env_file=None)
+    assert "operator-secret-123" not in str(caught.value)
+    assert "db-password-456" not in str(caught.value)

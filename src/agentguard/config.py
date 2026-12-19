@@ -9,10 +9,13 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agentguard.monitor.rules import Thresholds
+from agentguard.payments.stripe_test import TEST_KEY_PREFIXES
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # hide_input_in_errors: a validation error must not repeat the values it was given,
+    # which include secrets (STRIPE_SECRET_KEY, OPERATOR_TOKEN, passwords in the URLs).
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     # Owner login: runs migrations and creates the app login. The app never uses it
     # unless APP_DATABASE_URL is unset.
@@ -54,10 +57,30 @@ class Settings(BaseSettings):
     # are only protected against a full rewrite once anchored, so this is the window.
     anchor_every_seconds: int | None = Field(default=None, gt=0)
 
+    # Payments (agentguard.payments): which provider the gateway pays through.
+    # "mock": in memory, nothing leaves the process (default).
+    # "stripe_test": Stripe in test mode, with STRIPE_SECRET_KEY; only a test key
+    #   (sk_test_… / rk_test_…) is accepted, so no real money can move.
+    payment_adapter: Literal["mock", "stripe_test"] = "mock"
+    stripe_secret_key: SecretStr | None = None
+
     @model_validator(mode="after")
     def _tsa_configured(self) -> Self:
         if self.anchor_type == "rfc3161" and not (self.anchor_tsa_url and self.anchor_tsa_certs):
             raise ValueError("ANCHOR_TYPE=rfc3161 needs ANCHOR_TSA_URL and ANCHOR_TSA_CERTS")
+        return self
+
+    @model_validator(mode="after")
+    def _stripe_test_key(self) -> Self:
+        if self.payment_adapter != "stripe_test":
+            return self
+        key = self.stripe_secret_key.get_secret_value() if self.stripe_secret_key else ""
+        if not key.startswith(TEST_KEY_PREFIXES):
+            # Never put the key in the message: a live key is a secret too.
+            raise ValueError(
+                "PAYMENT_ADAPTER=stripe_test needs STRIPE_SECRET_KEY set to a Stripe "
+                "test-mode key (sk_test_… or rk_test_…)"
+            )
         return self
 
     @property

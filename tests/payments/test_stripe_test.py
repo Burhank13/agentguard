@@ -101,7 +101,6 @@ def test_authorize_creates_a_manual_capture_intent(
         "payment_method": "pm_card_visa",
         "automatic_payment_methods[enabled]": "true",
         "automatic_payment_methods[allow_redirects]": "never",
-        "error_on_requires_action": "true",
         "description": "AgentGuard test payment to trains.example",
         # Only our ref and the merchant: nothing about the principal or the agent.
         "metadata[agentguard_ref]": "req-1",
@@ -117,6 +116,20 @@ def test_declined_card_is_a_decline_not_an_error(
     assert result.reference == "pi_fake1"  # the declined intent, for reconciliation
     assert result.detail == "declined by Stripe: generic_decline"
     assert fake.calls[0].params["payment_method"] == "pm_card_visa_chargeDeclined"
+
+
+def test_card_that_wants_3d_secure_is_cancelled_and_not_held(
+    fake: FakeStripe, adapter: StripeTestAdapter
+) -> None:
+    """No customer is there to authenticate: cancel the intent, report it as not held."""
+    fake.needs_action = True
+    result = adapter.authorize(**PAYMENT)
+    assert (result.succeeded, result.reference) == (False, "pi_fake1")
+    assert result.detail == "not held by Stripe: requires_action"
+    assert fake.intents["pi_fake1"]["status"] == "canceled"
+    assert fake.calls[-1].idempotency_key == "agentguard:req-1:cancel"
+    with pytest.raises(ValueError, match="declined, nothing to capture"):
+        adapter.capture("req-1")
 
 
 def test_declined_payment_cannot_be_captured_and_release_does_nothing(

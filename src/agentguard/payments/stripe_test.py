@@ -99,10 +99,10 @@ class StripeTestAdapter:
                     "capture_method": "manual",
                     "confirm": True,
                     "payment_method": card,
-                    # Cards only need no redirect, so no return_url; a card that wants
-                    # 3-D Secure fails here instead of waiting for a customer.
+                    # No redirecting methods, so no return_url. (`error_on_requires_action`
+                    # is refused by Stripe together with automatic_payment_methods; a card
+                    # that wants 3-D Secure comes back `requires_action`, handled below.)
                     "automatic_payment_methods": {"enabled": True, "allow_redirects": "never"},
-                    "error_on_requires_action": True,
                     "description": f"AgentGuard test payment to {merchant}",
                     "metadata": {"agentguard_ref": ref, "merchant": merchant},
                 },
@@ -119,8 +119,9 @@ class StripeTestAdapter:
             raise ValueError(f"ref {ref} was already used for a different payment") from exc
 
         if intent.status != "requires_capture":
-            # Not a hold (should not happen with the settings above). Make sure nothing is
-            # left pending, then report it as not held.
+            # Not a hold, e.g. `requires_action`: the card wants 3-D Secure, and there is no
+            # customer here to complete it. Make sure nothing is left pending, then report
+            # it as not held.
             self._cancel(ref, intent.id)
             result = PaymentResult(False, intent.id, f"not held by Stripe: {intent.status}")
             return self._remember(ref, merchant, amount_minor, currency, result, "declined")

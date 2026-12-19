@@ -93,3 +93,26 @@ def test_anchoring_error_is_reported_plainly(monkeypatch: pytest.MonkeyPatch) ->
     result = runner.invoke(cli.app, ["demo", "run", "happy", "--scripted"])
     assert result.exit_code == 1
     assert "anchoring failed: the TSA at https://tsa.example did not answer" in result.output
+
+
+@pytest.mark.parametrize(
+    ("adapter", "key", "shown"),
+    [
+        ("mock", None, "Payments: mock (PAYMENT_ADAPTER=mock)"),
+        ("stripe_test", "sk_test_abc", "Payments: Stripe test mode (PAYMENT_ADAPTER=stripe_test)"),
+    ],
+)
+def test_the_payment_provider_is_shown(
+    monkeypatch: pytest.MonkeyPatch, adapter: str, key: str | None, shown: str
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        payment_adapter=adapter,
+        stripe_secret_key=SecretStr(key) if key else None,
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    use_scenario(monkeypatch, True)
+    result = runner.invoke(cli.app, ["demo", "run", "happy", "--scripted"])
+    assert shown in result.output
+    if key:
+        assert key not in result.output

@@ -7,7 +7,8 @@ runs the monitor's scheduled pass alongside, as `agentguard monitor run --every 
 a real deployment.
 
 The keys are made fresh for each run and live only in memory. Nothing here holds payment
-credentials: the gateway pays through its own (mock) adapter.
+credentials: the gateway pays through its own adapter (PAYMENT_ADAPTER: the mock, or
+Stripe in test mode).
 """
 
 import datetime as dt
@@ -224,9 +225,10 @@ def show_outcome(factory: sessionmaker[Session], world: DemoWorld, out: Out) -> 
     out("")
     out("Payment requests the gateway recorded:")
     for action in requests:
+        # The provider's reference shows where the payment went: mock_… or Stripe's pi_….
         out(
             f"  {action.amount_minor:>6} {action.currency} {action.merchant:<18} "
-            f"{action.status:<17} {action.decision_reason}"
+            f"{action.status:<17} {action.decision_reason:<20} {action.payment_ref or ''}"
         )
     if not requests:
         out("  (none)")
