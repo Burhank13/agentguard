@@ -80,7 +80,15 @@ class World:
 class BrokenAdapter:
     """A provider that can't be reached: the outcome of every payment is unknown."""
 
-    def pay(self, *, merchant: str, amount_minor: int, currency: str, ref: str) -> PaymentResult:
+    def authorize(
+        self, *, merchant: str, amount_minor: int, currency: str, ref: str
+    ) -> PaymentResult:
+        raise ConnectionError("provider timed out")
+
+    def capture(self, ref: str) -> PaymentResult:
+        raise ConnectionError("provider timed out")
+
+    def release(self, ref: str) -> None:
         raise ConnectionError("provider timed out")
 
 
@@ -176,6 +184,7 @@ def test_allowed_payment_is_executed_and_recorded(
         "USD",
     )
     assert payment.ref == result["id"]  # the request id is the idempotency key
+    assert payment.state == "captured"  # held, then taken
 
     row = stored(app_session, response)
     assert row.status == "executed"
@@ -367,6 +376,32 @@ def test_unknown_payment_outcome_leaves_the_request_allowed(
     assert (row.status, row.payment_ref) == ("allowed", None)
     # It may have been paid, so it still counts toward the cap.
     assert decided(pay(client, world, clock, amount_minor=5_001))["reason"] == "OVER_CAP"
+
+
+class CaptureTimesOut(MockPaymentAdapter):
+    """The hold goes through, then the provider stops answering before the capture."""
+
+    def capture(self, ref: str) -> PaymentResult:
+        raise ConnectionError("provider timed out")
+
+
+def test_capture_timeout_after_a_hold_is_an_unknown_outcome(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    adapter = CaptureTimesOut()
+    app.dependency_overrides[get_payment_adapter] = lambda: adapter
+    response = pay(client, world, clock, amount_minor=5_000)
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert (detail["status"], detail["detail"]) == ("allowed", "payment outcome unknown")
+    assert [p.state for p in adapter.payments] == ["held"]  # held, never taken or dropped
+    row = app_session.get(ActionRequest, uuid.UUID(detail["id"]))
+    assert row is not None
+    assert (row.status, row.payment_ref) == ("allowed", None)
+    assert [event for event, _, _ in action_events(app_session)] == [
+        "action.decided",
+        "action.outcome_unknown",
+    ]
 
 
 # --- spending periods --------------------------------------------------------------------

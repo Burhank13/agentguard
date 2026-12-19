@@ -5,7 +5,8 @@ human is checked and paid exactly the way an allowed one is:
 
 1. `lock_delegation`: lock the delegation row, so parallel decisions take turns.
 2. `check`: verify the delegation, add up spend so far, apply the policy.
-3. `execute`: pay through the adapter (after the lock is released) and record the outcome.
+3. `execute`: pay through the adapter (after the lock is released): hold the money, then
+   take it, and record the outcome.
 
 None of these commit, except `execute`, which must commit around the payment call.
 """
@@ -148,13 +149,16 @@ def execute(session: Session, adapter: PaymentAdapter, action: ActionRequest) ->
     """
     if action.status not in ("allowed", "approved"):
         raise ValueError(f"action {action.id} is {action.status}, not ready to pay")
+    ref = str(action.id)
     try:
-        result = adapter.pay(
+        result = adapter.authorize(
             merchant=action.merchant,
             amount_minor=action.amount_minor,
             currency=action.currency,
-            ref=str(action.id),
+            ref=ref,
         )
+        if result.succeeded:
+            result = adapter.capture(ref)
     except Exception:
         # The outcome is unknown: the money may or may not have moved. Leave the status as
         # it is, so it keeps counting toward the cap, to be settled later by asking the
