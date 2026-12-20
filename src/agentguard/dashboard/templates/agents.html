@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Agents{% endblock %}
+{% block content %}
+<h1>Agents</h1>
+{% if not agents %}
+<p class="empty">No agents yet.</p>
+{% else %}
+<table>
+  <thead>
+    <tr><th>Agent</th><th>Principal</th><th>Status</th><th>Frozen since</th><th>Agent id</th></tr>
+  </thead>
+  <tbody>
+    {% for row in agents %}
+    <tr>
+      <td>{{ row.agent.name }}</td>
+      <td>{{ row.principal.name }}</td>
+      <td><span class="status status-{{ row.agent.status }}">{{ row.agent.status }}</span></td>
+      <td>{{ row.agent.frozen_at | time }}</td>
+      <td><code>{{ row.agent.id }}</code></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

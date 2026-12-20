@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Delegations{% endblock %}
+{% block content %}
+<h1>Delegations</h1>
+{% if not delegations %}
+<p class="empty">No delegations yet.</p>
+{% else %}
+<table>
+  <thead>
+    <tr>
+      <th>Agent</th><th>Principal</th><th>Status</th><th>Cap</th><th>Approval above</th>
+      <th>Merchants</th><th>Purpose</th><th>Valid</th><th>Delegation id</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in delegations %}
+    {% set d = row.delegation %}
+    <tr>
+      <td>{{ row.agent.name }}</td>
+      <td>{{ row.principal.name }}</td>
+      <td><span class="status {% if row.status == 'VALID' %}status-active{% else %}status-frozen{% endif %}">{{ row.status }}</span></td>
+      <td>{{ d.spend_cap_minor | money(d.currency) }} / {{ d.period }}</td>
+      <td>{{ d.approval_threshold_minor | money(d.currency) }}</td>
+      <td>{{ d.merchant_allowlist | join(", ") }}</td>
+      <td>{{ d.purpose }}</td>
+      <td>{{ d.not_before | time }} to {{ d.expires_at | time }}{% if d.revoked_at %}<br>revoked {{ d.revoked_at | time }}{% endif %}</td>
+      <td><code>{{ d.id }}</code></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

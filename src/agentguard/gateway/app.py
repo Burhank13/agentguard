@@ -1,12 +1,16 @@
 """Policy gateway HTTP application."""
 
-from fastapi import FastAPI, Request, status
+from collections.abc import Awaitable, Callable
+
+from fastapi import FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 
 from agentguard import __version__
 from agentguard.approvals.service import ApprovalError
 from agentguard.approvals.service import Problem as ApprovalProblem
+from agentguard.dashboard import routes as dashboard
 from agentguard.delegation.service import DelegationError, Problem
 from agentguard.gateway import actions, agents, approvals, audit, delegations
 from agentguard.monitor.breaker import BreakerError
@@ -18,6 +22,32 @@ app.include_router(delegations.router)
 app.include_router(actions.router)
 app.include_router(approvals.router)
 app.include_router(audit.router)
+app.include_router(dashboard.router)
+app.mount(f"{dashboard.PREFIX}/static", StaticFiles(directory=dashboard.STATIC_DIR), name="static")
+
+# For every dashboard response. No scripts at all, styles only from our own file, never
+# shown inside another site's frame (no clickjacking of buttons), forms post only here,
+# and pages are not kept in caches.
+DASHBOARD_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+@app.middleware("http")
+async def dashboard_headers(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    response = await call_next(request)
+    if request.url.path == dashboard.PREFIX or request.url.path.startswith(f"{dashboard.PREFIX}/"):
+        response.headers.update(DASHBOARD_HEADERS)
+    return response
+
 
 # HTTP status for each Problem; anything not listed is a 422 (the request made no sense).
 _STATUS_FOR_PROBLEM = {
