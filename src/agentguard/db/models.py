@@ -86,6 +86,10 @@ class Agent(Base):
         CheckConstraint(
             "(status = 'frozen') = (frozen_at IS NOT NULL)", name="frozen_at_when_frozen"
         ),
+        # Not required while frozen: freezes from before migration 0011 have none.
+        CheckConstraint(
+            "freeze_id IS NULL OR status = 'frozen'", name="freeze_id_only_when_frozen"
+        ),
         # Lets delegations reference (agent, principal) together; see Delegation below.
         UniqueConstraint("id", "principal_id", name="uq_agents_id_principal_id"),
     )
@@ -97,6 +101,8 @@ class Agent(Base):
     status: Mapped[str] = mapped_column(String(10), default="active", server_default="active")
     # When the current freeze began; set exactly while frozen. See monitor.breaker.
     frozen_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Names the current freeze; the alerts that caused it carry the same id.
+    freeze_id: Mapped[uuid.UUID | None]
     created_at: Mapped[dt.datetime] = _created_at()
 
 
@@ -244,6 +250,7 @@ class Alert(Base):
         CheckConstraint("rule ~ '^[a-z][a-z_]{0,29}$'", name="rule"),
         CheckConstraint(f"severity IN ({_sql_list(ALERT_SEVERITIES)})", name="severity"),
         Index("ix_alerts_agent_id_created_at", "agent_id", "created_at"),
+        Index("ix_alerts_freeze_id", "freeze_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -253,6 +260,9 @@ class Alert(Base):
     # Never signed or hashed from here (the audit event carries its own canonical copy),
     # so JSONB is fine.
     details: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    # The freeze this alert caused (set on the high alerts of the pass that froze the
+    # agent), else None.
+    freeze_id: Mapped[uuid.UUID | None]
     created_at: Mapped[dt.datetime] = _created_at()
 
 

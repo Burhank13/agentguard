@@ -219,6 +219,41 @@ def test_frozen_at_is_set_exactly_while_frozen(app_session: Session, statement: 
         app_session.execute(text(statement), {"id": agent_id})
 
 
+def test_app_login_can_set_and_clear_freeze_id(app_session: Session) -> None:
+    agent_id = make_delegation(app_session).agent_id
+    freeze_id = uuid.uuid4()
+    app_session.execute(
+        text(
+            "UPDATE agents SET status = 'frozen', frozen_at = now(), freeze_id = :f WHERE id = :id"
+        ),
+        {"f": freeze_id, "id": agent_id},
+    )
+    assert app_session.get_one(Agent, agent_id, populate_existing=True).freeze_id == freeze_id
+    app_session.execute(
+        text(
+            "UPDATE agents SET status = 'active', frozen_at = NULL, freeze_id = NULL WHERE id = :id"
+        ),
+        {"id": agent_id},
+    )
+
+
+def test_freeze_id_is_never_set_on_an_active_agent(app_session: Session) -> None:
+    agent_id = make_delegation(app_session).agent_id
+    with pytest.raises(IntegrityError, match="ck_agents_freeze_id_only_when_frozen"):
+        app_session.execute(
+            text("UPDATE agents SET freeze_id = gen_random_uuid() WHERE id = :id"),
+            {"id": agent_id},
+        )
+
+
+def test_an_alert_can_carry_a_freeze_id(app_session: Session) -> None:
+    agent_id = make_delegation(app_session).agent_id
+    freeze_id = uuid.uuid4()
+    alert = add_alert(app_session, agent_id, freeze_id=freeze_id)
+    app_session.refresh(alert)
+    assert alert.freeze_id == freeze_id
+
+
 def test_agent_status_is_still_checked(app_session: Session) -> None:
     agent_id = make_delegation(app_session).agent_id
     with pytest.raises(IntegrityError, match="ck_agents_status"):
@@ -238,6 +273,7 @@ def test_agent_status_is_still_checked(app_session: Session) -> None:
         "DELETE FROM approvals",
         "TRUNCATE approvals",
         "UPDATE alerts SET severity = 'low'",
+        "UPDATE alerts SET freeze_id = NULL",
         "DELETE FROM alerts",
         "TRUNCATE alerts",
         "ALTER TABLE approvals DISABLE TRIGGER approvals_check_pending",

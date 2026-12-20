@@ -21,7 +21,7 @@ from agentguard.db.models import ActionRequest
 from agentguard.delegation.service import revoke
 from agentguard.gateway.actions import get_payment_adapter
 from agentguard.gateway.app import app
-from agentguard.monitor.breaker import freeze
+from agentguard.monitor.breaker import freeze, unfreeze
 from agentguard.spending import PaymentOutcomeUnknown
 from tests.payments.hooked import HookedAdapter
 from tests.test_api_pay import NOW, Clock, World, action_events, decided, pay, stored
@@ -107,8 +107,7 @@ def test_cancelled_payment_frees_the_cap(
     the freeze is the case where the freed cap shows."""
     use(HookedAdapter(after_hold=freezer(app_session, world)))
     assert decided(pay(client, world, clock, amount_minor=5_000))["status"] == "cancelled"
-    world.agent.status, world.agent.frozen_at = "active", None  # as an unfreeze would
-    app_session.flush()
+    unfreeze(app_session, world.agent.id, actor=events.OPERATOR, now=clock.now)
     use(HookedAdapter())
     for _ in range(2):  # the whole 10,000 cap is still there
         assert decided(pay(client, world, clock, amount_minor=5_000))["status"] == "executed"

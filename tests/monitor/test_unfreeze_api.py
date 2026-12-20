@@ -97,6 +97,7 @@ def test_operator_reads_a_frozen_agent(client: TestClient, frozen: World) -> Non
         "principal_id": str(frozen.agent.principal_id),
         "status": "frozen",
         "frozen_at": "2026-12-09T12:00:00Z",
+        "freeze_id": str(frozen.agent.freeze_id),
         "freeze_alerts": [],  # frozen by hand, not by the monitor
     }
 
@@ -210,14 +211,15 @@ def principal_reads(
     return client.get(f"/agents/{world.agent.id}", headers=headers)
 
 
-def add_alert(session: Session, world: World, *, at: dt.datetime, rule: str) -> Alert:
+def add_alert(session: Session, world: World, *, rule: str, freeze_id: uuid.UUID | None) -> Alert:
     row = Alert(
         id=uuid.uuid4(),
         agent_id=world.agent.id,
         rule=rule,
         severity="high",
         details={"subject": ""},
-        created_at=at,
+        freeze_id=freeze_id,
+        created_at=NOW,  # all at the freeze's moment: only freeze_id may tell them apart
     )
     session.add(row)
     session.flush()
@@ -251,7 +253,7 @@ def test_monitor_freeze_shows_its_alerts_and_the_principal_lifts_it(
     [alert] = view["freeze_alerts"]
     assert (alert["rule"], alert["severity"]) == ("repeated_denials", "high")
     assert alert["details"]["merchants"] == ["evil.example"]
-    assert alert["created_at"] == view["frozen_at"]
+    assert view["freeze_id"] is not None
 
     shown = dt.datetime.fromisoformat(view["frozen_at"])
     signature = sign_unfreeze(world.agent.id, shown, world.principal_keys.private_key)
@@ -261,9 +263,9 @@ def test_monitor_freeze_shows_its_alerts_and_the_principal_lifts_it(
 def test_only_the_alerts_of_the_current_freeze_are_shown(
     client: TestClient, frozen: World, clock: Clock, app_session: Session
 ) -> None:
-    add_alert(app_session, frozen, at=NOW - dt.timedelta(days=1), rule="older_incident")
-    add_alert(app_session, frozen, at=NOW, rule="velocity")
-    add_alert(app_session, frozen, at=NOW + dt.timedelta(seconds=1), rule="after_freeze")
+    add_alert(app_session, frozen, rule="older_freeze", freeze_id=uuid.uuid4())
+    add_alert(app_session, frozen, rule="no_freeze", freeze_id=None)
+    add_alert(app_session, frozen, rule="velocity", freeze_id=frozen.agent.freeze_id)
 
     view = ok(principal_reads(client, frozen, clock))
     assert [a["rule"] for a in view["freeze_alerts"]] == ["velocity"]
@@ -272,7 +274,7 @@ def test_only_the_alerts_of_the_current_freeze_are_shown(
 def test_operator_sees_the_freeze_alerts_too(
     client: TestClient, frozen: World, app_session: Session
 ) -> None:
-    add_alert(app_session, frozen, at=NOW, rule="velocity")
+    add_alert(app_session, frozen, rule="velocity", freeze_id=frozen.agent.freeze_id)
     view = ok(client.get(f"/agents/{frozen.agent.id}", headers=OPERATOR))
     assert [a["rule"] for a in view["freeze_alerts"]] == ["velocity"]
 
@@ -280,7 +282,7 @@ def test_operator_sees_the_freeze_alerts_too(
 def test_an_unfrozen_agent_shows_no_freeze_alerts(
     client: TestClient, frozen: World, clock: Clock, app_session: Session
 ) -> None:
-    add_alert(app_session, frozen, at=NOW, rule="velocity")
+    add_alert(app_session, frozen, rule="velocity", freeze_id=frozen.agent.freeze_id)
     view = ok(unfreeze_request(client, frozen.agent.id, headers=OPERATOR))
     assert view["freeze_alerts"] == []
     assert ok(principal_reads(client, frozen, clock))["freeze_alerts"] == []

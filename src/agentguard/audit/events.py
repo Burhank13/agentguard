@@ -90,7 +90,7 @@ def agent_registered(session: Session, agent: Agent, *, actor: str) -> AuditLogE
 
 
 def agent_frozen(session: Session, agent: Agent, *, reason: str, actor: str) -> AuditLogEntry:
-    if agent.status != "frozen" or agent.frozen_at is None:
+    if agent.status != "frozen" or agent.frozen_at is None or agent.freeze_id is None:
         raise ValueError(f"agent {agent.id} is not frozen")
     return append(
         session,
@@ -100,6 +100,7 @@ def agent_frozen(session: Session, agent: Agent, *, reason: str, actor: str) -> 
             "agent_id": str(agent.id),
             "reason": reason,
             "frozen_at": format_timestamp(agent.frozen_at),
+            "freeze_id": str(agent.freeze_id),
         },
     )
 
@@ -140,6 +141,7 @@ def alert_raised(session: Session, alert: Alert) -> AuditLogEntry:
             "severity": alert.severity,
             "details": alert.details,
             "created_at": format_timestamp(alert.created_at),
+            "freeze_id": str(alert.freeze_id) if alert.freeze_id else None,
         },
     )
 

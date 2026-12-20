@@ -5,6 +5,7 @@ with database access would. Every test is rolled back afterwards.
 """
 
 import datetime as dt
+import uuid
 
 import pytest
 from sqlalchemy import Engine, text
@@ -15,7 +16,7 @@ from agentguard.audit import events
 from agentguard.audit.verifier import AuditReport, Finding, FindingKind, verify_database, verify_log
 from agentguard.audit.writer import append
 from agentguard.core.crypto import generate_keypair
-from agentguard.core.hashchain import BreakReason
+from agentguard.core.hashchain import BreakReason, format_timestamp
 from agentguard.db.models import ActionRequest, Principal
 from agentguard.delegation.service import revoke
 from agentguard.monitor.breaker import freeze, unfreeze
@@ -202,12 +203,12 @@ def test_silently_lifted_freeze_is_reported(db_session: Session, world: World) -
     freeze(db_session, world.agent.id, reason="velocity", actor=events.GATEWAY, now=FROZE_AT)
     tamper(
         db_session,
-        "UPDATE agents SET status = 'active', frozen_at = NULL WHERE id = :id",
+        "UPDATE agents SET status = 'active', frozen_at = NULL, freeze_id = NULL WHERE id = :id",
         id=world.agent.id,
     )
     finding = only_finding(verify_log(db_session))
     assert (finding.kind, finding.subject) == (FindingKind.ROW_CHANGED, f"agent:{world.agent.id}")
-    assert finding.detail == "differs from log: status, frozen_at"
+    assert finding.detail == "differs from log: status, frozen_at, freeze_id"
     assert finding.seq == seq_of(db_session, "agent.frozen")
 
 
@@ -245,6 +246,68 @@ def test_moved_frozen_at_is_reported(db_session: Session, world: World) -> None:
     assert only_finding(verify_log(db_session)).detail == "differs from log: frozen_at"
 
 
+def test_moved_freeze_id_is_reported(db_session: Session, world: World) -> None:
+    """A different freeze_id would show other alerts as the cause of this freeze."""
+    freeze(db_session, world.agent.id, reason="velocity", actor=events.GATEWAY, now=FROZE_AT)
+    tamper(
+        db_session,
+        "UPDATE agents SET freeze_id = gen_random_uuid() WHERE id = :id",
+        id=world.agent.id,
+    )
+    assert only_finding(verify_log(db_session)).detail == "differs from log: freeze_id"
+
+
+def test_freezes_and_alerts_logged_before_freeze_id_still_verify(
+    db_session: Session, world: World
+) -> None:
+    """Events written before migration 0011 have no freeze_id key: read as None."""
+    append(
+        db_session,
+        events.EventType.AGENT_FROZEN,
+        events.GATEWAY,
+        {
+            "agent_id": str(world.agent.id),
+            "reason": "velocity",
+            "frozen_at": format_timestamp(FROZE_AT),
+        },
+    )
+    tamper(
+        db_session,
+        "UPDATE agents SET status = 'frozen', frozen_at = :at WHERE id = :id",
+        at=FROZE_AT,
+        id=world.agent.id,
+    )
+    alert_id = uuid.uuid4()
+    append(
+        db_session,
+        events.EventType.ALERT_RAISED,
+        events.GATEWAY,
+        {
+            "alert_id": str(alert_id),
+            "agent_id": str(world.agent.id),
+            "rule": "velocity",
+            "severity": "high",
+            "details": {},
+            "created_at": format_timestamp(FROZE_AT),
+        },
+    )
+    tamper(
+        db_session,
+        "INSERT INTO alerts (id, agent_id, rule, severity, details, created_at) "
+        "VALUES (:id, :agent, 'velocity', 'high', '{}', :at)",
+        id=alert_id,
+        agent=world.agent.id,
+        at=FROZE_AT,
+    )
+    assert verify_log(db_session).ok
+
+    # ...but giving either one a freeze_id afterwards is still caught.
+    tamper(
+        db_session, "UPDATE alerts SET freeze_id = gen_random_uuid() WHERE id = :id", id=alert_id
+    )
+    assert only_finding(verify_log(db_session)).subject == f"alert:{alert_id}"
+
+
 def raise_an_alert(session: Session, world: World) -> str:
     """The monitor notes the world's first payment: a new merchant. Returns the alert id."""
     now = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
@@ -264,6 +327,7 @@ def test_alerts_verify_clean(db_session: Session, world: World) -> None:
         ("severity = 'medium'", "severity"),
         ('details = details || \'{"merchant": "other.example"}\'', "details"),
         ("created_at = created_at - interval '1 day'", "created_at"),
+        ("freeze_id = gen_random_uuid()", "freeze_id"),  # shown as a freeze's cause
     ],
 )
 def test_softened_alert_is_reported(

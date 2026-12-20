@@ -12,8 +12,9 @@ from sqlalchemy.orm import Session
 from agentguard.config import Settings, get_settings
 from agentguard.db.models import Agent, Alert
 from agentguard.gateway.app import app
-from agentguard.monitor import runner
+from agentguard.monitor import rules, runner
 from agentguard.monitor.breaker import freeze, unfreeze
+from agentguard.monitor.rules import Thresholds
 from agentguard.payments.mock import MockPaymentAdapter
 from tests.conftest import audit_events
 from tests.test_api_pay import NOW, Clock, World, decided, pay
@@ -92,6 +93,14 @@ def test_burst_of_suspicious_requests_freezes_the_agent(
     [(_, _, frozen)] = audit_events(app_session, "agent.frozen")
     assert frozen["reason"] == "repeated_denials"
 
+    # The alert names the freeze it caused, in the row and in the log.
+    freeze_id = app_session.get_one(Agent, world.agent.id).freeze_id
+    assert freeze_id is not None
+    assert alert.freeze_id == freeze_id
+    assert frozen["freeze_id"] == str(freeze_id)
+    [(_, _, raised)] = audit_events(app_session, "alert.raised")
+    assert raised["freeze_id"] == str(freeze_id)
+
 
 def test_velocity_freezes_too(
     client: TestClient, world: World, clock: Clock, app_session: Session
@@ -112,6 +121,7 @@ def test_spend_spike_alerts_without_freezing(
     errand(client, world, clock, amount_minor=3_000)  # 60.00 of a 100.00 cap in a minute
     assert rules_raised(app_session, world) == ["new_merchant", "spend_spike"]
     assert status_of(app_session, world) == "active"
+    assert [a.freeze_id for a in alerts(app_session, world)] == [None, None]
 
 
 def test_new_merchant_is_noted_once_ever(
@@ -227,3 +237,44 @@ def test_scheduled_pass_skips_quiet_agents(app_session: Session, world: World) -
         app_session, now=NOW, thresholds=settings.monitor_thresholds, approval_ttl=TEN_MINUTES
     )
     assert (result.expired, result.agents) == ([], [])
+
+
+# --- which alerts carry the freeze_id ---------------------------------------------------
+
+
+def fire(monkeypatch: pytest.MonkeyPatch, *found: rules.Alert) -> None:
+    """Make the rules report exactly these alerts on the next run."""
+    monkeypatch.setattr(runner.rules, "check_all", lambda *args, **kwargs: list(found))
+
+
+HIGH = rules.Alert(rules.Rule.VELOCITY, rules.Severity.HIGH, "", {"requests": 99})
+LOW = rules.Alert(rules.Rule.NEW_MERCHANT, rules.Severity.LOW, "shop.example", {})
+
+
+def test_only_the_high_alerts_of_the_freezing_pass_carry_its_id(
+    app_session: Session, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The low alert was raised in the same pass but did not cause the freeze."""
+    fire(monkeypatch, HIGH, LOW)
+    result = runner.check_agent(app_session, world.agent.id, now=NOW, thresholds=Thresholds())
+    assert result.froze
+    freeze_id = app_session.get_one(Agent, world.agent.id).freeze_id
+    assert {a.rule: a.freeze_id for a in alerts(app_session, world)} == {
+        "velocity": freeze_id,
+        "new_merchant": None,
+    }
+
+
+def test_alerts_on_an_already_frozen_agent_carry_no_freeze_id(
+    app_session: Session, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """They did not cause the freeze that is in place, so they are not shown as its cause."""
+    freeze(app_session, world.agent.id, reason="manual", actor="operator", now=NOW)
+    before = app_session.get_one(Agent, world.agent.id).freeze_id
+    fire(monkeypatch, HIGH)
+    later = NOW + TEN_MINUTES
+    result = runner.check_agent(app_session, world.agent.id, now=later, thresholds=Thresholds())
+    assert not result.froze
+    [alert] = alerts(app_session, world)
+    assert alert.freeze_id is None
+    assert app_session.get_one(Agent, world.agent.id).freeze_id == before

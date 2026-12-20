@@ -8,7 +8,8 @@ For each alert the rules return:
 - If the same rule already fired about the same subject inside that rule's window, it is
   the same incident: nothing is written. A new merchant is noted once, ever.
 - Otherwise an `alerts` row and an `alert.raised` audit event are written.
-If any newly raised alert is high severity, the agent is frozen (actor `gateway`).
+If any newly raised alert is high severity, the agent is frozen (actor `gateway`), and
+those high alerts carry the freeze's `freeze_id`, so reading the agent shows why.
 
 Requests denied because the agent was already frozen are left out: they cannot move money,
 and counting them would freeze the agent again the moment a human lifted the freeze.
@@ -69,7 +70,7 @@ def check_agent(
     session: Session, agent_id: uuid.UUID, *, now: dt.datetime, thresholds: rules.Thresholds
 ) -> AgentResult:
     """Run every rule over one agent's recent requests; record and act. Flushes only."""
-    lock_agent(session, agent_id)
+    agent = lock_agent(session, agent_id)
     start = now - lookback(thresholds)
     recent = session.scalars(
         select(ActionRequest)
@@ -101,15 +102,32 @@ def check_agent(
         known_merchants=_known_merchants(session, agent_id, before=start),
     )
 
+    new = [a for a in found if not _already_raised(session, agent_id, a, now, thresholds)]
+    high = sorted({str(a.rule) for a in new if a.severity is rules.Severity.HIGH})
+    # Decide on the freeze before writing the alerts: they are insert-only, so the ones
+    # behind it must carry its id from the start. The agent row is locked, so its status
+    # cannot change in between. Already frozen: these alerts did not cause that freeze.
+    freeze_id = uuid.uuid4() if high and agent.status != "frozen" else None
     raised = [
-        _raise(session, agent_id, alert, now)
-        for alert in found
-        if not _already_raised(session, agent_id, alert, now, thresholds)
+        _raise(
+            session,
+            agent_id,
+            alert,
+            now,
+            freeze_id=freeze_id if alert.severity is rules.Severity.HIGH else None,
+        )
+        for alert in new
     ]
     froze = False
-    high = sorted({row.rule for row in raised if row.severity == rules.Severity.HIGH})
-    if high:
-        froze = freeze(session, agent_id, reason=",".join(high), actor=events.GATEWAY, now=now)
+    if freeze_id is not None:
+        froze = freeze(
+            session,
+            agent_id,
+            reason=",".join(high),
+            actor=events.GATEWAY,
+            now=now,
+            freeze_id=freeze_id,
+        )
     return AgentResult(agent_id, raised, froze)
 
 
@@ -212,13 +230,21 @@ def _already_raised(
     return bool(session.scalar(query))
 
 
-def _raise(session: Session, agent_id: uuid.UUID, alert: rules.Alert, now: dt.datetime) -> AlertRow:
+def _raise(
+    session: Session,
+    agent_id: uuid.UUID,
+    alert: rules.Alert,
+    now: dt.datetime,
+    *,
+    freeze_id: uuid.UUID | None,
+) -> AlertRow:
     row = AlertRow(
         id=uuid.uuid4(),
         agent_id=agent_id,
         rule=str(alert.rule),
         severity=str(alert.severity),
         details={"subject": alert.subject, **alert.details},
+        freeze_id=freeze_id,
         created_at=now,
     )
     session.add(row)

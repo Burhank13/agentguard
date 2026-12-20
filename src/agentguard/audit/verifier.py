@@ -225,15 +225,21 @@ def _check_freeze(agent: Agent, events: _Events) -> Iterator[Finding]:
     current = {
         "status": agent.status,
         "frozen_at": format_timestamp(agent.frozen_at) if agent.frozen_at else None,
+        "freeze_id": str(agent.freeze_id) if agent.freeze_id else None,
     }
     if not logged:
         if agent.status != "active" or agent.frozen_at is not None:
             yield Finding(FindingKind.NOT_LOGGED, subject, None, "freeze has no event")
         return
     seq, event_type, latest = max(logged, key=lambda item: item[0])
-    expected: dict[str, Any] = {"status": "active", "frozen_at": None}
+    expected: dict[str, Any] = {"status": "active", "frozen_at": None, "freeze_id": None}
     if event_type is EventType.AGENT_FROZEN:
-        expected = {"status": "frozen", "frozen_at": latest.payload["frozen_at"]}
+        expected = {
+            "status": "frozen",
+            "frozen_at": latest.payload["frozen_at"],
+            # None for freezes logged before freeze_id existed (migration 0011).
+            "freeze_id": latest.payload.get("freeze_id"),
+        }
     if changed := _differences(expected, current):
         yield Finding(FindingKind.ROW_CHANGED, subject, seq, changed)
 
@@ -388,6 +394,9 @@ def _check_alerts(session: Session, events: _Events) -> Iterator[Finding]:
                 "severity": alert.severity,
                 "details": alert.details,
                 "created_at": format_timestamp(alert.created_at),
+                # Moving an alert onto another freeze would change what the principal is
+                # shown as its cause. (Absent from events before 0011: read as None.)
+                "freeze_id": str(alert.freeze_id) if alert.freeze_id else None,
             },
         )
         if changed:

@@ -46,6 +46,7 @@ def test_freeze_sets_status_and_logs_it(app_session: Session, world: World) -> N
     assert freeze_it(app_session, world) is True
     agent = agent_of(app_session, world)
     assert (agent.status, agent.frozen_at) == ("frozen", NOW)
+    assert agent.freeze_id is not None
     assert audit_events(app_session, "agent.") == [
         (
             "agent.frozen",
@@ -54,9 +55,39 @@ def test_freeze_sets_status_and_logs_it(app_session: Session, world: World) -> N
                 "agent_id": str(world.agent.id),
                 "reason": "repeated_denials",
                 "frozen_at": "2026-12-09T12:00:00.000000Z",
+                "freeze_id": str(agent.freeze_id),
             },
         )
     ]
+
+
+def test_each_freeze_gets_its_own_id_and_unfreeze_clears_it(
+    app_session: Session, world: World
+) -> None:
+    freeze_it(app_session, world)
+    first = agent_of(app_session, world).freeze_id
+    unfreeze(app_session, world.agent.id, actor="operator", now=LATER)
+    assert agent_of(app_session, world).freeze_id is None
+    freeze_it(app_session, world, at=LATER)
+    second = agent_of(app_session, world).freeze_id
+    assert None not in (first, second)
+    assert first != second
+
+
+def test_freeze_uses_the_id_it_is_given(app_session: Session, world: World) -> None:
+    """The monitor names the freeze first, so the alerts behind it can carry the id."""
+    given = uuid.uuid4()
+    freeze(
+        app_session, world.agent.id, reason="velocity", actor="gateway", now=NOW, freeze_id=given
+    )
+    assert agent_of(app_session, world).freeze_id == given
+
+
+def test_freezing_a_frozen_agent_keeps_its_freeze_id(app_session: Session, world: World) -> None:
+    freeze_it(app_session, world)
+    first = agent_of(app_session, world).freeze_id
+    assert freeze_it(app_session, world, at=LATER) is False
+    assert agent_of(app_session, world).freeze_id == first
 
 
 def test_freezing_a_frozen_agent_changes_nothing(app_session: Session, world: World) -> None:

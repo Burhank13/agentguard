@@ -58,11 +58,19 @@ class BreakerError(Exception):
 
 
 def freeze(
-    session: Session, agent_id: uuid.UUID, *, reason: str, actor: str, now: dt.datetime
+    session: Session,
+    agent_id: uuid.UUID,
+    *,
+    reason: str,
+    actor: str,
+    now: dt.datetime,
+    freeze_id: uuid.UUID | None = None,
 ) -> bool:
     """Freeze the agent. True if this call froze it, False if it was frozen already.
 
     `reason` is a short code saying why, e.g. the rules that fired; it goes in the log.
+    `freeze_id` names this freeze: the monitor passes the id it put on the alerts behind
+    it; otherwise a new one is made.
     """
     if not reason.strip() or len(reason) > MAX_REASON_LENGTH:
         raise ValueError(f"reason must be 1 to {MAX_REASON_LENGTH} characters and not blank")
@@ -71,6 +79,7 @@ def freeze(
         return False
     agent.status = "frozen"
     agent.frozen_at = now
+    agent.freeze_id = freeze_id or uuid.uuid4()
     session.flush()
     events.agent_frozen(session, agent, reason=reason, actor=actor)
     return True
@@ -99,6 +108,7 @@ def unfreeze(
         )
     agent.status = "active"
     agent.frozen_at = None
+    agent.freeze_id = None
     session.flush()
     events.agent_unfrozen(session, agent, lifted=lifted, unfrozen_at=now, actor=actor)
     return agent

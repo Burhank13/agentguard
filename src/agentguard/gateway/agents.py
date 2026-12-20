@@ -60,6 +60,7 @@ class AgentView(BaseModel):
     principal_id: uuid.UUID
     status: str  # active or frozen
     frozen_at: dt.datetime | None  # what the principal signs to unfreeze
+    freeze_id: uuid.UUID | None  # names the current freeze (None for one from before 0011)
     # The monitor's alerts that caused the current freeze; empty when the agent is active
     # or was frozen by hand.
     freeze_alerts: list[AlertView]
@@ -123,21 +124,21 @@ def _view(session: Session, agent: Agent) -> AgentView:
         principal_id=agent.principal_id,
         status=agent.status,
         frozen_at=agent.frozen_at.astimezone(dt.UTC) if agent.frozen_at else None,
+        freeze_id=agent.freeze_id,
         freeze_alerts=_freeze_alerts(session, agent),
     )
 
 
 def _freeze_alerts(session: Session, agent: Agent) -> list[AlertView]:
-    """The alerts raised in the monitor pass that froze the agent.
+    """The alerts that caused the current freeze: those carrying its freeze_id.
 
-    The monitor raises its alerts and freezes with the same `now` (monitor/runner.py), so
-    they share the freeze's timestamp exactly. A freeze by hand has no alerts at that time.
+    A freeze by hand has none, and so has one from before freeze_id existed.
     """
-    if agent.status != "frozen" or agent.frozen_at is None:
+    if agent.freeze_id is None:
         return []
     rows = session.scalars(
         select(Alert)
-        .where(Alert.agent_id == agent.id, Alert.created_at == agent.frozen_at)
+        .where(Alert.agent_id == agent.id, Alert.freeze_id == agent.freeze_id)
         .order_by(Alert.rule, Alert.id)
     )
     return [
