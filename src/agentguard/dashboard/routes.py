@@ -6,18 +6,24 @@ which also stops them posting forms here), Path=/dashboard (never sent to the AP
 Secure when served over https. Every page needs a valid cookie, else it redirects to the
 login page. Pages only read; acting (approvals) comes later, with CSRF tokens.
 
+The activity and alerts lists refresh themselves: htmx (vendored in `static/`, no other
+script) fetches `.../rows` every few seconds and swaps the table body. Such a request
+without a valid session gets 401 with `HX-Redirect`, so the whole page goes to the login
+form (a plain redirect would be followed by the browser and land inside the table).
+
 The pages read with the app login, like the API. They render with Jinja2 autoescaping,
 so names and merchants from the database are shown as text, never run as HTML.
 """
 
 import datetime as dt
+import json
 import secrets
 import urllib.parse
 from pathlib import Path
 from typing import Annotated, Any
 
 import jinja2
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
@@ -25,7 +31,7 @@ from sqlalchemy.orm import Session
 
 from agentguard.config import Settings, get_settings
 from agentguard.dashboard import session as login_session
-from agentguard.db.models import Agent, Delegation, Principal
+from agentguard.db.models import ActionRequest, Agent, Alert, Delegation, Principal
 from agentguard.db.session import get_session
 from agentguard.delegation.service import verify_delegation
 from agentguard.gateway.agent_auth import utc_now
@@ -36,6 +42,9 @@ HOME_PATH = f"{PREFIX}/agents"
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_LOGIN_BODY = 2048
 LIST_LIMIT = 200  # newest first; paging can come when a demo needs it
+FEED_LIMIT = 100  # rows in the self-refreshing lists
+REFRESH_SECONDS = 5
+HTMX_FILE = "htmx-2.0.11.min.js"  # sha256 pinned in tests/dashboard
 
 # Two decimal places, except these (the currencies the delegation schema allows).
 _ZERO_DECIMAL = frozenset({"JPY"})
@@ -68,8 +77,41 @@ def format_time(moment: dt.datetime | None) -> str:
     return "" if moment is None else moment.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+def canonical(value: Any) -> str:
+    """Alert details as compact JSON with sorted keys (shown as text, escaped)."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+# How each status or severity is coloured: ok (green), bad (red), wait (amber), or plain.
+_TONES = {
+    "executed": "ok",
+    "active": "ok",
+    "VALID": "ok",
+    "denied": "bad",
+    "failed": "bad",
+    "rejected": "bad",
+    "cancelled": "bad",
+    "frozen": "bad",
+    "high": "bad",
+    "pending_approval": "wait",
+    "medium": "wait",
+}
+
+
+def tone(value: str) -> str:
+    """The colour class for a status: unknown values (e.g. a delegation problem) are bad
+    unless they mean "in progress", which stays plain."""
+    if value in _TONES:
+        return _TONES[value]
+    return "plain" if value in {"allowed", "approved", "low"} else "bad"
+
+
 templates.env.filters["money"] = format_minor  # {{ amount_minor | money(currency) }}
 templates.env.filters["time"] = format_time
+templates.env.filters["canonical"] = canonical
+templates.env.filters["tone"] = tone
+templates.env.globals["htmx_file"] = HTMX_FILE
+templates.env.globals["refresh_seconds"] = REFRESH_SECONDS
 
 
 def _operator_token(settings: Settings) -> str:
@@ -81,11 +123,19 @@ def require_login(
     settings: SettingsDep,
     now: NowDep,
     cookie: Annotated[str | None, Cookie(alias=login_session.COOKIE_NAME, max_length=200)] = None,
+    hx_request: Annotated[str | None, Header(alias="HX-Request", max_length=10)] = None,
 ) -> None:
-    """Let the request through only with a valid session cookie; else go and log in."""
+    """Let the request through only with a valid session cookie; else go and log in.
+
+    A page load is redirected (303). An htmx refresh gets 401 + `HX-Redirect`, which htmx
+    turns into a full-page move to the login form.
+    """
     token = _operator_token(settings)
-    if not token or cookie is None or not login_session.is_valid(token, cookie, now=now):
-        raise HTTPException(status.HTTP_303_SEE_OTHER, headers={"Location": LOGIN_PATH})
+    if token and cookie is not None and login_session.is_valid(token, cookie, now=now):
+        return
+    if hx_request == "true":
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, headers={"HX-Redirect": LOGIN_PATH})
+    raise HTTPException(status.HTTP_303_SEE_OTHER, headers={"Location": LOGIN_PATH})
 
 
 LoggedIn = Depends(require_login)
@@ -202,3 +252,58 @@ def delegations_page(request: Request, session: SessionDep, now: NowDep) -> HTML
         )
     context: dict[str, Any] = {"page": "delegations", "delegations": delegations}
     return templates.TemplateResponse(request, "delegations.html", context)
+
+
+@router.get("/activity", dependencies=[LoggedIn])
+def activity_page(request: Request, session: SessionDep) -> HTMLResponse:
+    context: dict[str, Any] = {"page": "activity", "actions": _recent_actions(session)}
+    return templates.TemplateResponse(request, "activity.html", context)
+
+
+@router.get("/activity/rows", dependencies=[LoggedIn])
+def activity_rows(request: Request, session: SessionDep) -> HTMLResponse:
+    """Just the table rows, for htmx to swap in."""
+    context: dict[str, Any] = {"actions": _recent_actions(session)}
+    return templates.TemplateResponse(request, "_activity_rows.html", context)
+
+
+@router.get("/alerts", dependencies=[LoggedIn])
+def alerts_page(request: Request, session: SessionDep) -> HTMLResponse:
+    context: dict[str, Any] = {"page": "alerts", "alerts": _recent_alerts(session)}
+    return templates.TemplateResponse(request, "alerts.html", context)
+
+
+@router.get("/alerts/rows", dependencies=[LoggedIn])
+def alerts_rows(request: Request, session: SessionDep) -> HTMLResponse:
+    context: dict[str, Any] = {"alerts": _recent_alerts(session)}
+    return templates.TemplateResponse(request, "_alert_rows.html", context)
+
+
+def _recent_actions(session: Session) -> list[dict[str, Any]]:
+    """The newest payment requests, whatever happened to them, with the agent's name."""
+    rows = session.execute(
+        select(ActionRequest, Agent)
+        .join(Agent, ActionRequest.agent_id == Agent.id)
+        .order_by(ActionRequest.created_at.desc(), ActionRequest.id)
+        .limit(FEED_LIMIT)
+    ).all()
+    return [{"action": action, "agent": agent} for action, agent in rows]
+
+
+def _recent_alerts(session: Session) -> list[dict[str, Any]]:
+    """The newest alerts, and for each whether it froze its agent and still does."""
+    rows = session.execute(
+        select(Alert, Agent)
+        .join(Agent, Alert.agent_id == Agent.id)
+        .order_by(Alert.created_at.desc(), Alert.id)
+        .limit(FEED_LIMIT)
+    ).all()
+    return [
+        {
+            "alert": alert,
+            "agent": agent,
+            "froze": alert.freeze_id is not None,
+            "current": alert.freeze_id is not None and alert.freeze_id == agent.freeze_id,
+        }
+        for alert, agent in rows
+    ]

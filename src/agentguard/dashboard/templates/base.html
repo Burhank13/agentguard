@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{% endblock %} · AgentGuard</title>
   <link rel="stylesheet" href="/dashboard/static/dashboard.css">
+  {#- htmx: no injected styles (the CSP forbids them), no eval, no scripts from responses,
+      no copies of pages in localStorage, requests to this origin only. -#}
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0,"refreshOnHistoryMiss":true,"selfRequestsOnly":true}'>
+  <script src="/dashboard/static/{{ htmx_file }}" defer></script>
 </head>
 <body>
   <header class="top">
@@ -13,6 +17,8 @@
     <nav>
       <a href="/dashboard/agents" {% if page == "agents" %}aria-current="page"{% endif %}>Agents</a>
       <a href="/dashboard/delegations" {% if page == "delegations" %}aria-current="page"{% endif %}>Delegations</a>
+      <a href="/dashboard/activity" {% if page == "activity" %}aria-current="page"{% endif %}>Activity</a>
+      <a href="/dashboard/alerts" {% if page == "alerts" %}aria-current="page"{% endif %}>Alerts</a>
     </nav>
     <form method="post" action="/dashboard/logout" class="logout">
       <button type="submit">Log out</button>

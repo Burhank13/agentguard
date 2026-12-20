@@ -1,0 +1,18 @@
+{#- The rows of the alerts table: part of the page, and what htmx fetches to refresh it. -#}
+{% for row in alerts %}
+{% set a = row.alert %}
+<tr>
+  <td>{{ a.created_at | time }}</td>
+  <td>{{ row.agent.name }}</td>
+  <td>{{ a.rule }}</td>
+  <td><span class="status tone-{{ a.severity | tone }}">{{ a.severity }}</span></td>
+  <td><code>{{ a.details | canonical }}</code></td>
+  <td>
+    {%- if row.current %}<span class="status tone-bad">froze the agent: still frozen</span>
+    {%- elif row.froze %}froze the agent (since lifted)
+    {%- endif -%}
+  </td>
+</tr>
+{% else %}
+<tr><td colspan="6" class="empty">No alerts yet.</td></tr>
+{% endfor %}

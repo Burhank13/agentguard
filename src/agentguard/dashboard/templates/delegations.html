@@ -18,7 +18,7 @@
     <tr>
       <td>{{ row.agent.name }}</td>
       <td>{{ row.principal.name }}</td>
-      <td><span class="status {% if row.status == 'VALID' %}status-active{% else %}status-frozen{% endif %}">{{ row.status }}</span></td>
+      <td><span class="status tone-{{ row.status | tone }}">{{ row.status }}</span></td>
       <td>{{ d.spend_cap_minor | money(d.currency) }} / {{ d.period }}</td>
       <td>{{ d.approval_threshold_minor | money(d.currency) }}</td>
       <td>{{ d.merchant_allowlist | join(", ") }}</td>

@@ -9,6 +9,8 @@
   --ok-bg: #e5f4ec;
   --bad: #a8321f;
   --bad-bg: #fbe9e5;
+  --wait: #8a5a00;
+  --wait-bg: #fbf0d9;
   --accent: #2b4c7e;
 }
 
@@ -23,6 +25,8 @@
     --ok-bg: #1d3a2b;
     --bad: #f0a291;
     --bad-bg: #45211a;
+    --wait: #f0c674;
+    --wait-bg: #3d3014;
     --accent: #9db8e3;
   }
 }
@@ -66,8 +70,11 @@ td { font-variant-numeric: tabular-nums; }
 code { font-size: 0.8rem; color: var(--muted); }
 
 .status { display: inline-block; padding: 0.05rem 0.5rem; border-radius: 999px; font-size: 0.85rem; }
-.status-active { background: var(--ok-bg); color: var(--ok); }
-.status-frozen { background: var(--bad-bg); color: var(--bad); }
+.tone-ok { background: var(--ok-bg); color: var(--ok); }
+.tone-bad { background: var(--bad-bg); color: var(--bad); }
+.tone-wait { background: var(--wait-bg); color: var(--wait); }
+.tone-plain { background: var(--bg); color: var(--muted); }
+td.num { text-align: right; white-space: nowrap; }
 
 .empty, .hint { color: var(--muted); }
 .error { color: var(--bad); }

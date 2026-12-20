@@ -25,12 +25,14 @@ app.include_router(audit.router)
 app.include_router(dashboard.router)
 app.mount(f"{dashboard.PREFIX}/static", StaticFiles(directory=dashboard.STATIC_DIR), name="static")
 
-# For every dashboard response. No scripts at all, styles only from our own file, never
+# For every dashboard response. Scripts (htmx) and styles only from our own files, never
+# inline; htmx may call back only to this origin. Never
 # shown inside another site's frame (no clickjacking of buttons), forms post only here,
 # and pages are not kept in caches.
 DASHBOARD_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'none'; style-src 'self'; form-action 'self'; "
+        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'none'; base-uri 'none'"
     ),
     "X-Content-Type-Options": "nosniff",

@@ -1,2 +1,4 @@
 # Recorded evidence (a real TSA token and its CA): keep byte-exact, no line-ending changes.
 tests/anchoring/data/** -text
+# Vendored htmx (dashboard): byte-exact, its sha256 is pinned in tests/dashboard.
+src/agentguard/dashboard/static/htmx-*.min.js -text

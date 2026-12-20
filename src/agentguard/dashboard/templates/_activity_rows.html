@@ -1,0 +1,16 @@
+{#- The rows of the activity table: part of the page, and what htmx fetches to refresh it. -#}
+{% for row in actions %}
+{% set a = row.action %}
+<tr>
+  <td>{{ a.created_at | time }}</td>
+  <td>{{ row.agent.name }}</td>
+  <td>{{ a.merchant }}</td>
+  <td class="num">{{ a.amount_minor | money(a.currency) }}</td>
+  <td>{{ a.purpose }}</td>
+  <td><span class="status tone-{{ a.status | tone }}">{{ a.status }}</span></td>
+  <td>{{ a.decision_reason }}</td>
+  <td><code>{{ a.payment_ref or "" }}</code></td>
+</tr>
+{% else %}
+<tr><td colspan="8" class="empty">No payment requests yet.</td></tr>
+{% endfor %}

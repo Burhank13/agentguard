@@ -14,7 +14,7 @@
     <tr>
       <td>{{ row.agent.name }}</td>
       <td>{{ row.principal.name }}</td>
-      <td><span class="status status-{{ row.agent.status }}">{{ row.agent.status }}</span></td>
+      <td><span class="status tone-{{ row.agent.status | tone }}">{{ row.agent.status }}</span></td>
       <td>{{ row.agent.frozen_at | time }}</td>
       <td><code>{{ row.agent.id }}</code></td>
     </tr>

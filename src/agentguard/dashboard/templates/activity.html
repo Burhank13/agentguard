@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Activity{% endblock %}
+{% block content %}
+<h1>Activity</h1>
+<p class="hint">Every payment request, newest first. Refreshes every {{ refresh_seconds }} seconds.</p>
+<table>
+  <thead>
+    <tr>
+      <th>When</th><th>Agent</th><th>Merchant</th><th>Amount</th><th>Purpose</th>
+      <th>Status</th><th>Reason</th><th>Payment reference</th>
+    </tr>
+  </thead>
+  <tbody id="activity-rows" hx-get="/dashboard/activity/rows" hx-trigger="every {{ refresh_seconds }}s" hx-swap="innerHTML">
+    {% include "_activity_rows.html" %}
+  </tbody>
+</table>
+{% endblock %}

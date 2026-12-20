@@ -198,7 +198,8 @@ def test_security_headers(browser: TestClient, path: str) -> None:
     for response in (browser.get(path), log_in(browser)):
         csp = response.headers["content-security-policy"]
         assert "default-src 'none'" in csp and "frame-ancestors 'none'" in csp
-        assert "script-src" not in csp  # no scripts allowed at all
+        assert "script-src 'self';" in csp and "connect-src 'self';" in csp  # htmx only
+        assert "unsafe-inline" not in csp and "unsafe-eval" not in csp
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["cache-control"] == "no-store"
 
@@ -225,11 +226,11 @@ def test_agents_page_lists_agents_and_who_is_frozen(
     logged_in: TestClient, world: World, app_session: Session
 ) -> None:
     html = page(logged_in, "/dashboard/agents")
-    assert "booker" in html and "Asha" in html and "status-active" in html
+    assert "booker" in html and "Asha" in html and "tone-ok" in html
 
     freeze(app_session, world.agent.id, reason="velocity", actor="gateway", now=NOW)
     html = page(logged_in, "/dashboard/agents")
-    assert "status-frozen" in html
+    assert "tone-bad" in html
     assert "2026-12-09 12:00:00 UTC" in html
     assert str(world.agent.id) in html
 

@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Alerts{% endblock %}
+{% block content %}
+<h1>Alerts</h1>
+<p class="hint">What the monitor flagged, newest first. A high alert freezes its agent. Refreshes every {{ refresh_seconds }} seconds.</p>
+<table>
+  <thead>
+    <tr><th>When</th><th>Agent</th><th>Rule</th><th>Severity</th><th>Details</th><th>Freeze</th></tr>
+  </thead>
+  <tbody id="alert-rows" hx-get="/dashboard/alerts/rows" hx-trigger="every {{ refresh_seconds }}s" hx-swap="innerHTML">
+    {% include "_alert_rows.html" %}
+  </tbody>
+</table>
+{% endblock %}
