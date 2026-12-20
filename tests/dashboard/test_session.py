@@ -5,7 +5,7 @@ import secrets
 
 import pytest
 
-from agentguard.dashboard.session import LIFETIME, is_valid, new_session
+from agentguard.dashboard.session import LIFETIME, csrf_is_valid, csrf_token, is_valid, new_session
 
 TOKEN = secrets.token_urlsafe(32)
 NOW = dt.datetime(2026, 12, 20, 9, 0, tzinfo=dt.UTC)
@@ -54,3 +54,26 @@ def test_extending_the_expiry_breaks_the_mac() -> None:
 def test_malformed_cookies_are_refused(cookie: str) -> None:
     _, expires, mac = new_session(TOKEN, now=NOW).split(".")
     assert not is_valid(TOKEN, cookie.format(expires=expires, mac=mac), now=NOW)
+
+
+# --- CSRF tokens ------------------------------------------------------------------------
+
+
+def test_csrf_token_belongs_to_one_session_and_one_token() -> None:
+    first = new_session(TOKEN, now=NOW)
+    second = new_session(TOKEN, now=NOW + dt.timedelta(seconds=1))
+    token = csrf_token(TOKEN, first)
+    assert csrf_is_valid(TOKEN, first, token)
+    assert not csrf_is_valid(TOKEN, second, token)
+    assert not csrf_is_valid(TOKEN + "-rotated", first, token)
+
+
+def test_csrf_token_and_session_mac_cannot_stand_in_for_each_other() -> None:
+    cookie = new_session(TOKEN, now=NOW)
+    assert not csrf_is_valid(TOKEN, cookie, cookie.split(".")[2])
+    assert csrf_token(TOKEN, cookie) not in cookie
+
+
+@pytest.mark.parametrize("given", ["", "é", "x" * 43])
+def test_wrong_csrf_tokens(given: str) -> None:
+    assert not csrf_is_valid(TOKEN, new_session(TOKEN, now=NOW), given)

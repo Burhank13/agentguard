@@ -36,7 +36,8 @@ from agentguard.db.models import (
 )
 
 CLI = "cli"
-OPERATOR = "operator"
+OPERATOR = "operator"  # the operator token on the API
+DASHBOARD = "dashboard"  # the operator, logged in to the dashboard
 GATEWAY = "gateway"
 
 

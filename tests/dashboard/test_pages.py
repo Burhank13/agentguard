@@ -201,6 +201,9 @@ def test_security_headers(browser: TestClient, path: str) -> None:
         assert "script-src 'self';" in csp and "connect-src 'self';" in csp  # htmx only
         assert "unsafe-inline" not in csp and "unsafe-eval" not in csp
         assert response.headers["x-content-type-options"] == "nosniff"
+        # no-referrer would make browsers send `Origin: null` on our own form posts
+        # (found with a real browser in 8.5), and the approval forms would be refused.
+        assert response.headers["referrer-policy"] == "same-origin"
         assert response.headers["cache-control"] == "no-store"
 
 

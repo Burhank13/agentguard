@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Approvals{% endblock %}
+{% block content %}
+<h1>Approvals</h1>
+
+{% if decided %}
+{% set a = decided.action %}
+{% set ap = decided.approval %}
+<div class="notice" role="status">
+  {% if a is none %}
+  There is no payment request <code>{{ decided.id }}</code>.
+  {% elif ap is none %}
+  Request <code>{{ a.id }}</code> is <strong>{{ a.status }}</strong>: it never needed approval.
+  {% elif ap.decided_by != "dashboard" %}
+  Already decided by <strong>{{ ap.decided_by }}</strong>: {{ ap.decision }}{% if ap.reason %} ({{ ap.reason }}){% endif %}. Nothing was changed.
+  {% elif a.status == "executed" %}
+  Approved and paid: {{ a.amount_minor | money(a.currency) }} to {{ a.merchant }}, reference <code>{{ a.payment_ref }}</code>.
+  {% elif a.status == "failed" %}
+  Approved, but the payment provider declined it: {{ a.decision_reason }}.
+  {% elif a.status == "cancelled" %}
+  Approved, but the hold was released before capture: {{ a.decision_reason }}.
+  {% elif a.status == "approved" %}
+  Approved, but the payment provider did not answer: the outcome is unknown. Check with the provider before trying again.
+  {% elif ap.reason %}
+  Not paid: the gateway rejected it on checking again ({{ ap.reason }}).
+  {% else %}
+  Rejected: {{ a.amount_minor | money(a.currency) }} to {{ a.merchant }} will not be paid.
+  {% endif %}
+</div>
+{% endif %}
+
+<p class="hint">Payments above their delegation's approval threshold, oldest first. Approving checks the policy again as of now. Refreshes every {{ refresh_seconds }} seconds.</p>
+<table>
+  <thead>
+    <tr><th>Requested</th><th>Agent</th><th>Merchant</th><th>Amount</th><th>Purpose</th><th>Decide by</th><th>Decision</th></tr>
+  </thead>
+  <tbody id="approval-rows" hx-get="/dashboard/approvals/rows" hx-trigger="every {{ refresh_seconds }}s" hx-swap="innerHTML">
+    {% include "_approval_rows.html" %}
+  </tbody>
+</table>
+{% endblock %}

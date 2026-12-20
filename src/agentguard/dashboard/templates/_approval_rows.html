@@ -1,0 +1,29 @@
+{#- Rows of the approvals table: part of the page, and what htmx fetches to refresh it.
+    Each form carries this session's CSRF token. -#}
+{% for row in waiting %}
+{% set a = row.action %}
+<tr>
+  <td>{{ a.created_at | time }}</td>
+  <td>{{ row.agent_name }}</td>
+  <td>{{ a.merchant }}</td>
+  <td class="num">{{ a.amount_minor | money(a.currency) }}</td>
+  <td>{{ a.purpose }}</td>
+  <td>{% if row.expired %}<span class="status tone-bad">expired</span>{% else %}{{ row.expires_at | time }}{% endif %}</td>
+  <td class="actions">
+    {% if row.expired %}
+    <span class="hint">too late: the gateway rejects it</span>
+    {% else %}
+    <form method="post" action="/dashboard/approvals/{{ a.id }}/approve">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="approve">Approve and pay</button>
+    </form>
+    <form method="post" action="/dashboard/approvals/{{ a.id }}/reject">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="reject">Reject</button>
+    </form>
+    {% endif %}
+  </td>
+</tr>
+{% else %}
+<tr><td colspan="7" class="empty">Nothing is waiting for a decision.</td></tr>
+{% endfor %}

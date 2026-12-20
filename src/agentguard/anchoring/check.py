@@ -24,6 +24,7 @@ The anchor check compares `entry_hash` values. It is only meaningful together wi
 chain check, which shows each `entry_hash` matches its entry's contents.
 """
 
+import hashlib
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -70,6 +71,13 @@ class AnchorCheck:
     @property
     def ok(self) -> bool:
         return not self.findings
+
+
+def ref_label(ref: str) -> str:
+    """A witness reference short enough to show. An RFC 3161 ref is the whole token."""
+    if len(ref) <= 64:
+        return ref
+    return f"token sha256:{hashlib.sha256(ref.encode()).hexdigest()[:16]} ({len(ref)} chars)"
 
 
 def check_anchors(session: Session, anchor: Anchor) -> AnchorCheck:

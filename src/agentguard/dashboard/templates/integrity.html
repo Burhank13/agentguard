@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Integrity{% endblock %}
+{% block content %}
+<h1>Integrity</h1>
+<p class="hint">Checks that the audit log is unbroken, that the database still says what the log recorded, and that the log is still the one given to the outside witness. The same check as <code>agentguard audit verify</code>.</p>
+<form method="post" action="/dashboard/integrity">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Verify integrity</button>
+</form>
+
+{% if result %}
+{% set r = result.report %}
+{% set c = r.chain %}
+<section class="verdict {% if result.intact %}tone-ok{% else %}tone-bad{% endif %}" role="status">
+  {% if result.intact %}Intact: no tampering found.{% else %}TAMPERING OR A PROBLEM FOUND: see below.{% endif %}
+  <span class="when">Checked {{ result.checked_at | time }} in {{ "%.2f" | format(result.seconds) }} s.</span>
+</section>
+
+<h2>Audit log</h2>
+{% if c.problem %}
+<p class="error">Broken at seq {{ c.problem.seq }}: {{ c.problem.reason }} ({{ c.problem.detail }}).</p>
+<p>{{ c.entries_checked }} entries verified before the break. From that point on the log cannot be trusted.</p>
+{% else %}
+<p>Intact: {{ c.entries_checked }} entries, last seq {{ c.last_seq }}.</p>
+<p>Head hash <code>{{ c.last_hash }}</code></p>
+{% endif %}
+
+<h2>Database against the log</h2>
+{% if not r.cross_checked %}
+<p class="error">Not checked: the log is broken, so there is nothing trustworthy to compare with.</p>
+{% elif not r.findings %}
+<p>Every principal, agent, delegation, payment, approval and alert matches the log.</p>
+{% else %}
+<p class="error">The database does not match the log ({{ r.findings | length }} findings):</p>
+<table>
+  <thead><tr><th>Finding</th><th>Row</th><th>Log seq</th><th>Detail</th></tr></thead>
+  <tbody>
+    {% for f in r.findings %}
+    <tr><td>{{ f.kind }}</td><td><code>{{ f.subject }}</code></td><td>{{ f.seq if f.seq is not none else "" }}</td><td>{{ f.detail }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>Outside witness</h2>
+{% set a = r.anchors %}
+{% if result.anchor_error %}
+<p class="error">The configured witness cannot be used: {{ result.anchor_error }}</p>
+{% elif a is none %}
+<p class="warn">Not checked: no witness is configured (<code>ANCHOR_TYPE=none</code>). Someone who rewrote the database and rebuilt the whole log to match would pass the checks above.</p>
+{% else %}
+<p>{{ a.anchors_verified }} anchors ({{ a.anchor_type }}, from {% if a.listed %}the witness's own list{% else %}our anchors table only{% endif %}) match the witness, covering up to seq {{ a.anchored_through }}.</p>
+{% if a.skipped %}<p class="hint">{{ a.skipped }} anchors from another kind of witness were not checked.</p>{% endif %}
+{% if c.last_seq > a.anchored_through %}
+<p class="warn">Not anchored yet: seq {{ a.anchored_through + 1 }} to {{ c.last_seq }}, protected by the hash chain only until the next <code>agentguard anchor run</code>.</p>
+{% endif %}
+{% if a.findings %}
+<p class="error">The log does not match the witness ({{ a.findings | length }} findings):</p>
+<table>
+  <thead><tr><th>Finding</th><th>Range</th><th>Witness ref</th><th>Detail</th></tr></thead>
+  <tbody>
+    {% for f in a.findings %}
+    <tr><td>{{ f.kind }}</td><td>{% if f.from_seq is not none %}{{ f.from_seq }} to {{ f.to_seq }}{% endif %}</td><td><code>{{ f.anchor_ref | ref_label }}</code></td><td>{{ f.detail }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

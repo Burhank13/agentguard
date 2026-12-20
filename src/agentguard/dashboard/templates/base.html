@@ -17,8 +17,10 @@
     <nav>
       <a href="/dashboard/agents" {% if page == "agents" %}aria-current="page"{% endif %}>Agents</a>
       <a href="/dashboard/delegations" {% if page == "delegations" %}aria-current="page"{% endif %}>Delegations</a>
+      <a href="/dashboard/approvals" {% if page == "approvals" %}aria-current="page"{% endif %}>Approvals</a>
       <a href="/dashboard/activity" {% if page == "activity" %}aria-current="page"{% endif %}>Activity</a>
       <a href="/dashboard/alerts" {% if page == "alerts" %}aria-current="page"{% endif %}>Alerts</a>
+      <a href="/dashboard/integrity" {% if page == "integrity" %}aria-current="page"{% endif %}>Integrity</a>
     </nav>
     <form method="post" action="/dashboard/logout" class="logout">
       <button type="submit">Log out</button>

@@ -36,7 +36,10 @@ DASHBOARD_HEADERS = {
         "frame-ancestors 'none'; base-uri 'none'"
     ),
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+    # Not "no-referrer": under it browsers send `Origin: null` on form posts, which the
+    # dashboard's Origin check must refuse. same-origin: our own requests carry their
+    # origin, other sites get nothing.
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-store",
 }
 

@@ -4,7 +4,19 @@ Login trades the operator token for a session cookie (see `session`): HttpOnly (
 scripts cannot read it), SameSite=Strict (other sites cannot make the browser send it,
 which also stops them posting forms here), Path=/dashboard (never sent to the API),
 Secure when served over https. Every page needs a valid cookie, else it redirects to the
-login page. Pages only read; acting (approvals) comes later, with CSRF tokens.
+login page.
+
+Forms that change something (approve, reject) are checked twice beyond SameSite: the
+`Origin` header, when the browser sends one, must be this site, and the form must carry
+the session's CSRF token (see `session.csrf_token`). The decision itself goes through
+the same service as the API and CLI, as actor `dashboard`; the browser is then sent to
+the approvals page showing what became of the request (post, redirect, get: reloading
+the page does not decide again).
+
+"Verify integrity" runs the same check as `agentguard audit verify`: the hash chain, the
+database against the log, and the log against the configured witness. It only reads,
+but it reads everything and may ask the witness, so it is a button (POST, with the CSRF
+token), never something a prefetched link can set off.
 
 The activity and alerts lists refresh themselves: htmx (vendored in `static/`, no other
 script) fetches `.../rows` every few seconds and swaps the table body. Such a request
@@ -15,10 +27,15 @@ The pages read with the app login, like the API. They render with Jinja2 autoesc
 so names and merchants from the database are shown as text, never run as HTML.
 """
 
+import contextlib
 import datetime as dt
 import json
 import secrets
+import time
 import urllib.parse
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -29,12 +46,21 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from agentguard.anchoring.base import Anchor, AnchorError
+from agentguard.anchoring.check import ref_label
+from agentguard.anchoring.factory import get_anchor
+from agentguard.approvals.service import ApprovalError, approve_and_pay, expires_at, pending, reject
+from agentguard.audit import events
+from agentguard.audit.verifier import AuditReport, verify_database
 from agentguard.config import Settings, get_settings
 from agentguard.dashboard import session as login_session
-from agentguard.db.models import ActionRequest, Agent, Alert, Delegation, Principal
-from agentguard.db.session import get_session
+from agentguard.db.models import ActionRequest, Agent, Alert, Approval, Delegation, Principal
+from agentguard.db.session import get_engine, get_session
 from agentguard.delegation.service import verify_delegation
 from agentguard.gateway.agent_auth import utc_now
+from agentguard.payments.base import PaymentAdapter
+from agentguard.payments.default import get_payment_adapter
+from agentguard.spending import PaymentOutcomeUnknown
 
 PREFIX = "/dashboard"
 LOGIN_PATH = f"{PREFIX}/login"
@@ -110,6 +136,7 @@ templates.env.filters["money"] = format_minor  # {{ amount_minor | money(currenc
 templates.env.filters["time"] = format_time
 templates.env.filters["canonical"] = canonical
 templates.env.filters["tone"] = tone
+templates.env.filters["ref_label"] = ref_label
 templates.env.globals["htmx_file"] = HTMX_FILE
 templates.env.globals["refresh_seconds"] = REFRESH_SECONDS
 
@@ -119,12 +146,24 @@ def _operator_token(settings: Settings) -> str:
     return settings.operator_token.get_secret_value() if settings.operator_token else ""
 
 
+@dataclass(frozen=True)
+class Login:
+    """A valid session: what forms need to make and check their CSRF token."""
+
+    token: str
+    cookie: str
+
+    @property
+    def csrf(self) -> str:
+        return login_session.csrf_token(self.token, self.cookie)
+
+
 def require_login(
     settings: SettingsDep,
     now: NowDep,
     cookie: Annotated[str | None, Cookie(alias=login_session.COOKIE_NAME, max_length=200)] = None,
     hx_request: Annotated[str | None, Header(alias="HX-Request", max_length=10)] = None,
-) -> None:
+) -> Login:
     """Let the request through only with a valid session cookie; else go and log in.
 
     A page load is redirected (303). An htmx refresh gets 401 + `HX-Redirect`, which htmx
@@ -132,13 +171,34 @@ def require_login(
     """
     token = _operator_token(settings)
     if token and cookie is not None and login_session.is_valid(token, cookie, now=now):
-        return
+        return Login(token, cookie)
     if hx_request == "true":
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, headers={"HX-Redirect": LOGIN_PATH})
     raise HTTPException(status.HTTP_303_SEE_OTHER, headers={"Location": LOGIN_PATH})
 
 
 LoggedIn = Depends(require_login)
+LoginDep = Annotated[Login, Depends(require_login)]
+
+
+async def require_action_form(request: Request, login: LoginDep) -> None:
+    """For forms that change something: same origin, and this session's CSRF token.
+
+    Async because it reads the body; the endpoints behind it stay plain functions, so
+    a slow payment provider holds a worker thread, not the server's event loop.
+    """
+    origin = request.headers.get("origin")
+    if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "form sent from another site")
+    given = await _form_field(request, "csrf")
+    if given is None or not login_session.csrf_is_valid(login.token, login.cookie, given):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "this form is out of date or not from this dashboard: reload the page",
+        )
+
+
+ActionForm = Depends(require_action_form)
 
 
 # --- logging in and out ---------------------------------------------------------------
@@ -307,3 +367,155 @@ def _recent_alerts(session: Session) -> list[dict[str, Any]]:
         }
         for alert, agent in rows
     ]
+
+
+# --- approvals ------------------------------------------------------------------------
+
+
+@router.get("/approvals")
+def approvals_page(
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+    now: NowDep,
+    login: LoginDep,
+    decided: uuid.UUID | None = None,
+) -> HTMLResponse:
+    """What waits for a decision, oldest first; after a decision, what became of it."""
+    context: dict[str, Any] = {
+        "page": "approvals",
+        "waiting": _waiting(session, settings, now),
+        "csrf": login.csrf,
+        "decided": _decided(session, decided),
+    }
+    return templates.TemplateResponse(request, "approvals.html", context)
+
+
+@router.get("/approvals/rows")
+def approvals_rows(
+    request: Request, session: SessionDep, settings: SettingsDep, now: NowDep, login: LoginDep
+) -> HTMLResponse:
+    context: dict[str, Any] = {"waiting": _waiting(session, settings, now), "csrf": login.csrf}
+    return templates.TemplateResponse(request, "_approval_rows.html", context)
+
+
+@router.post("/approvals/{action_id}/approve", dependencies=[ActionForm])
+def approve_from_dashboard(
+    action_id: uuid.UUID,
+    session: SessionDep,
+    settings: SettingsDep,
+    now: NowDep,
+    adapter: Annotated[PaymentAdapter, Depends(get_payment_adapter)],
+) -> RedirectResponse:
+    """Approve and pay if the policy still allows it now; otherwise it is rejected."""
+    # Not found, already decided, or paid with no answer from the provider: the page
+    # this redirects to shows which, from the database.
+    with contextlib.suppress(ApprovalError, PaymentOutcomeUnknown):
+        approve_and_pay(
+            session,
+            adapter,
+            action_id,
+            actor=events.DASHBOARD,
+            now=now,
+            approval_ttl=settings.approval_ttl,
+        )
+    return _show_decision(action_id)
+
+
+@router.post("/approvals/{action_id}/reject", dependencies=[ActionForm])
+def reject_from_dashboard(
+    action_id: uuid.UUID, session: SessionDep, settings: SettingsDep, now: NowDep
+) -> RedirectResponse:
+    with contextlib.suppress(ApprovalError):  # not found or already decided: the page says
+        reject(
+            session, action_id, actor=events.DASHBOARD, now=now, approval_ttl=settings.approval_ttl
+        )
+        session.commit()
+    return _show_decision(action_id)
+
+
+def _show_decision(action_id: uuid.UUID) -> RedirectResponse:
+    return RedirectResponse(f"{PREFIX}/approvals?decided={action_id}", status.HTTP_303_SEE_OTHER)
+
+
+def _waiting(session: Session, settings: Settings, now: dt.datetime) -> list[dict[str, Any]]:
+    actions = pending(session, limit=FEED_LIMIT)
+    agent_ids = {a.agent_id for a in actions}
+    names = {
+        row.id: row.name
+        for row in session.execute(select(Agent.id, Agent.name).where(Agent.id.in_(agent_ids)))
+    }
+    rows = []
+    for action in actions:
+        deadline = expires_at(action, settings.approval_ttl)
+        rows.append(
+            {
+                "action": action,
+                "agent_name": names.get(action.agent_id, ""),
+                "expires_at": deadline,
+                "expired": now >= deadline,
+            }
+        )
+    return rows
+
+
+def _decided(session: Session, action_id: uuid.UUID | None) -> dict[str, Any] | None:
+    """Where a request stands now, read fresh, whatever the form's outcome was."""
+    if action_id is None:
+        return None
+    action = session.get(ActionRequest, action_id, populate_existing=True)
+    if action is None:
+        return {"id": action_id, "action": None, "approval": None}
+    approval = session.scalar(select(Approval).where(Approval.action_request_id == action_id))
+    return {"id": action_id, "action": action, "approval": approval}
+
+
+# --- integrity ------------------------------------------------------------------------
+
+AnchorFactory = Callable[[], Anchor | None]
+Verifier = Callable[[Anchor | None], AuditReport]
+
+
+def get_anchor_factory(settings: SettingsDep) -> AnchorFactory:
+    """The configured witness, built when asked (it may fail: unreadable TSA certs)."""
+    return lambda: get_anchor(settings)
+
+
+def get_verifier() -> Verifier:
+    """`verify_database`: the whole check in one read-only snapshot, its own connection."""
+    return lambda anchor: verify_database(get_engine(), anchor)
+
+
+@router.get("/integrity")
+def integrity_page(request: Request, login: LoginDep) -> HTMLResponse:
+    """The button only: nothing is checked until it is pressed."""
+    context: dict[str, Any] = {"page": "integrity", "csrf": login.csrf, "result": None}
+    return templates.TemplateResponse(request, "integrity.html", context)
+
+
+@router.post("/integrity", dependencies=[ActionForm])
+def verify_integrity(
+    request: Request,
+    login: LoginDep,
+    now: NowDep,
+    anchor_factory: Annotated[AnchorFactory, Depends(get_anchor_factory)],
+    verifier: Annotated[Verifier, Depends(get_verifier)],
+) -> HTMLResponse:
+    """Run the check and show the result. A witness that cannot be set up does not stop
+    the chain and database checks, but the result is not called intact."""
+    anchor_error = ""
+    try:
+        anchor = anchor_factory()
+    except AnchorError as exc:
+        anchor, anchor_error = None, str(exc)
+    started = time.monotonic()
+    report = verifier(anchor)
+    result = {
+        "report": report,
+        "intact": report.ok and not anchor_error,
+        "anchor_error": anchor_error,
+        "checked_at": now,
+        "seconds": time.monotonic() - started,
+    }
+    context: dict[str, Any] = {"page": "integrity", "csrf": login.csrf, "result": result}
+    return templates.TemplateResponse(request, "integrity.html", context)

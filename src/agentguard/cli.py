@@ -11,7 +11,6 @@ through the gateway, signing with the principal's key.
 """
 
 import datetime as dt
-import hashlib
 import json
 import os
 import time
@@ -40,6 +39,7 @@ from agentguard.agent_client import (
 )
 from agentguard.anchoring.base import Anchor, AnchorError
 from agentguard.anchoring.check import AnchorCheck
+from agentguard.anchoring.check import ref_label as _ref_label
 from agentguard.anchoring.factory import get_anchor
 from agentguard.anchoring.proof import InclusionProof, prove_entry
 from agentguard.anchoring.service import anchor_new_entries
@@ -794,13 +794,6 @@ def _anchor_or_none() -> Anchor | None:
         return get_anchor(get_settings())
     except AnchorError as exc:  # e.g. the TSA's certificate file cannot be read
         _fail(f"the configured witness cannot be used: {exc}")
-
-
-def _ref_label(ref: str) -> str:
-    """A witness reference short enough to print. An RFC 3161 ref is the whole token."""
-    if len(ref) <= 64:
-        return ref
-    return f"token sha256:{hashlib.sha256(ref.encode()).hexdigest()[:16]} ({len(ref)} chars)"
 
 
 def _now() -> dt.datetime:

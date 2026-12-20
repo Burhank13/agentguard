@@ -8,6 +8,10 @@ the operator token, until it expires. No server-side state, so:
 - logging out clears the cookie in that browser, but a copy taken earlier keeps working
   until it expires. Hence the short lifetime.
 
+Forms that change something also carry a CSRF token: an HMAC of the session cookie,
+also keyed by the operator token. It is tied to that one session and ends with it, and a
+page from another site cannot know it (it cannot read our pages or the cookie).
+
 No I/O and no clock: callers pass `now`.
 """
 
@@ -41,8 +45,21 @@ def is_valid(token: str, cookie: str, *, now: dt.datetime) -> bool:
     return now.timestamp() < expires
 
 
+def csrf_token(token: str, cookie: str) -> str:
+    """The token every state-changing form of this session must send back."""
+    return _hmac(token, f"agentguard-dashboard-csrf:{VERSION}:{cookie}")
+
+
+def csrf_is_valid(token: str, cookie: str, given: str) -> bool:
+    return secrets.compare_digest(given.encode(), csrf_token(token, cookie).encode())
+
+
 def _mac(token: str, expires: int) -> str:
-    # The message names what it is for, so this MAC is useless as anything else.
-    message = f"agentguard-dashboard-session:{VERSION}:{expires}".encode()
-    digest = hmac.new(token.encode(), message, hashlib.sha256).digest()
+    return _hmac(token, f"agentguard-dashboard-session:{VERSION}:{expires}")
+
+
+def _hmac(token: str, message: str) -> str:
+    # Each message names what it is for, so a session MAC is useless as a CSRF token and
+    # the other way round.
+    digest = hmac.new(token.encode(), message.encode(), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
