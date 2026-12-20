@@ -86,10 +86,17 @@ def adapter(app_engine: Engine) -> Iterator[MockPaymentAdapter]:
 class LiveWorld:
     """A principal, an agent and one delegation, committed for real."""
 
-    def __init__(self, agent: Agent, agent_keys: KeyPair, delegation: Delegation) -> None:
+    def __init__(
+        self,
+        agent: Agent,
+        agent_keys: KeyPair,
+        delegation: Delegation,
+        principal_keys: KeyPair,
+    ) -> None:
         self.agent = agent
         self.agent_keys = agent_keys
         self.delegation = delegation
+        self.principal_keys = principal_keys
 
 
 @pytest.fixture
@@ -125,7 +132,7 @@ def make_world(engine: Engine) -> Iterator[Callable[..., LiveWorld]]:
             delegation = issue(
                 session, payload, sign_delegation(payload, principal_keys.private_key)
             )
-        world = LiveWorld(agent, agent_keys, delegation)
+        world = LiveWorld(agent, agent_keys, delegation, principal_keys)
         made.append(world)
         return world
 
@@ -415,3 +422,41 @@ def test_scripted_client_reports_a_bad_or_unreachable_gateway(
     down = agent_pay(f"http://127.0.0.1:{port}", world, key, 1_000)
     assert down.exit_code == 1
     assert "cannot reach the gateway" in down.output
+
+
+# --- the principal's CLI, over real HTTP --------------------------------------------------
+
+
+def test_principal_reads_and_unfreezes_over_http(
+    gateway_url: str,
+    adapter: MockPaymentAdapter,
+    make_world: Callable[..., LiveWorld],
+    engine: Engine,
+    tmp_path: Path,
+) -> None:
+    """The signed GET (no body) and the unfreeze POST through urllib and uvicorn."""
+    world = make_world()
+    with Session(engine) as session, session.begin():
+        freeze(
+            session,
+            world.agent.id,
+            reason="manual",
+            actor=events.OPERATOR,
+            now=dt.datetime.now(dt.UTC),
+        )
+    key = tmp_path / "principal.key"
+    key.write_text(world.principal_keys.private_key, encoding="ascii")
+    agent = str(world.agent.id)
+
+    shown = CliRunner().invoke(
+        cli.app, ["agent", "show", agent, f"--key={key}", f"--gateway={gateway_url}"]
+    )
+    assert shown.exit_code == 0, shown.output
+    assert field(shown, "status") == "frozen"
+
+    lifted = CliRunner().invoke(
+        cli.app, ["agent", "unfreeze", agent, f"--key={key}", f"--gateway={gateway_url}", "--yes"]
+    )
+    assert lifted.exit_code == 0, lifted.output
+    with Session(engine) as session:
+        assert session.get_one(Agent, world.agent.id).status == "active"

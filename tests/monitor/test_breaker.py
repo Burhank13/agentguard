@@ -152,9 +152,13 @@ def test_unfreeze_of_a_named_freeze_refuses_a_later_one(app_session: Session, wo
     freeze_it(app_session, world)
     unfreeze(app_session, world.agent.id, actor="operator", now=NOW)
     freeze_it(app_session, world, at=LATER)
-    with pytest.raises(BreakerError, match="frozen again") as caught:
+    with pytest.raises(BreakerError) as caught:
         unfreeze(app_session, world.agent.id, actor="principal:x", now=LATER, frozen_at=NOW)
-    assert problem_of(caught) is Problem.NOT_FROZEN
+    assert problem_of(caught) is Problem.FROZEN_AGAIN
+    assert str(caught.value) == (
+        f"agent {world.agent.id} was frozen again at 2026-12-09T12:30:00.000000Z; this "
+        "unfreeze was signed for the freeze at 2026-12-09T12:00:00.000000Z"
+    )
     assert agent_of(app_session, world).status == "frozen"
 
 
@@ -172,8 +176,8 @@ def test_what_the_principal_signs(world: World) -> None:
 def test_principal_signature_is_accepted(app_session: Session, world: World) -> None:
     freeze_it(app_session, world)
     signature = sign_unfreeze(world.agent.id, NOW, world.principal_keys.private_key)
-    principal_id, frozen_at = check_unfreeze_signature(app_session, world.agent.id, signature)
-    assert (principal_id, frozen_at) == (world.agent.principal_id, NOW)
+    principal_id = check_unfreeze_signature(app_session, world.agent.id, NOW, signature)
+    assert principal_id == world.agent.principal_id
 
 
 @pytest.mark.parametrize(
@@ -189,7 +193,7 @@ def test_nobody_else_can_sign_an_unfreeze(app_session: Session, world: World, wh
         key = World(app_session).principal_keys.private_key
     signature = sign_unfreeze(world.agent.id, NOW, key)
     with pytest.raises(BreakerError) as caught:
-        check_unfreeze_signature(app_session, world.agent.id, signature)
+        check_unfreeze_signature(app_session, world.agent.id, NOW, signature)
     assert problem_of(caught) is Problem.BAD_SIGNATURE
 
 
@@ -199,24 +203,34 @@ def test_old_unfreeze_signature_cannot_lift_a_new_freeze(
     """Replay: the signature that lifted the first freeze is useless against the second."""
     freeze_it(app_session, world)
     old = sign_unfreeze(world.agent.id, NOW, world.principal_keys.private_key)
-    check_unfreeze_signature(app_session, world.agent.id, old)
+    check_unfreeze_signature(app_session, world.agent.id, NOW, old)
     unfreeze(app_session, world.agent.id, actor="principal:x", now=NOW, frozen_at=NOW)
     freeze_it(app_session, world, at=LATER)
+
+    # Honest about what it was signed for: a real signature, for a freeze that is over.
+    check_unfreeze_signature(app_session, world.agent.id, NOW, old)
     with pytest.raises(BreakerError) as caught:
-        check_unfreeze_signature(app_session, world.agent.id, old)
+        unfreeze(app_session, world.agent.id, actor="principal:x", now=LATER, frozen_at=NOW)
+    assert problem_of(caught) is Problem.FROZEN_AGAIN
+    # Passed off as made for the new freeze: not what the principal signed.
+    with pytest.raises(BreakerError) as caught:
+        check_unfreeze_signature(app_session, world.agent.id, LATER, old)
     assert problem_of(caught) is Problem.BAD_SIGNATURE
+    assert agent_of(app_session, world).status == "frozen"
 
 
-def test_signature_check_on_an_active_agent(app_session: Session, world: World) -> None:
+def test_signature_check_is_only_about_who_signed(app_session: Session, world: World) -> None:
+    """On an active agent the signature still checks out; `unfreeze` then says NOT_FROZEN."""
     signature = sign_unfreeze(world.agent.id, NOW, world.principal_keys.private_key)
+    check_unfreeze_signature(app_session, world.agent.id, NOW, signature)
     with pytest.raises(BreakerError) as caught:
-        check_unfreeze_signature(app_session, world.agent.id, signature)
+        unfreeze(app_session, world.agent.id, actor="principal:x", now=NOW, frozen_at=NOW)
     assert problem_of(caught) is Problem.NOT_FROZEN
 
 
 def test_signature_check_on_an_unknown_agent(app_session: Session) -> None:
     with pytest.raises(BreakerError) as caught:
-        check_unfreeze_signature(app_session, uuid.uuid4(), "sig")
+        check_unfreeze_signature(app_session, uuid.uuid4(), NOW, "sig")
     assert problem_of(caught) is Problem.NOT_FOUND
 
 

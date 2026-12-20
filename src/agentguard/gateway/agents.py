@@ -7,7 +7,9 @@ the agent was frozen before signing the unfreeze, which binds to that `frozen_at
 
 Unfreezing is human only: the agent's principal, signing `{"action":"unfreeze_agent",
 "agent_id":"<id>","frozen_at":"<when the freeze began>"}`, or the operator token. The
-agent has neither, so a frozen agent cannot free itself.
+agent has neither, so a frozen agent cannot free itself. The request body carries the
+signature and the `frozen_at` it was made for: 403 if the principal did not sign that,
+409 NOT_FROZEN if the agent is active, 409 FROZEN_AGAIN if it is frozen since another time.
 """
 
 import datetime as dt
@@ -15,12 +17,11 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from agentguard.audit import events
-from agentguard.db.models import Agent, Alert
+from agentguard.db.models import Agent
 from agentguard.db.session import get_session
 from agentguard.gateway.agent_auth import utc_now
 from agentguard.gateway.auth import is_operator
@@ -31,6 +32,7 @@ from agentguard.monitor.breaker import (
     Problem,
     check_read_signature,
     check_unfreeze_signature,
+    freeze_alerts,
     unfreeze,
 )
 
@@ -45,6 +47,8 @@ class UnfreezeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     signature: Annotated[str, Field(max_length=200)]
+    # The freeze the signature was made for, exactly as `GET /agents/{id}` showed it.
+    frozen_at: AwareDatetime
 
 
 class AlertView(BaseModel):
@@ -90,7 +94,7 @@ def get_agent(
     agent = session.get(Agent, agent_id)
     if agent is None:
         raise BreakerError(Problem.NOT_FOUND, f"no agent {agent_id}")
-    return _view(session, agent)
+    return agent_view(session, agent)
 
 
 @router.post("/{agent_id}/unfreeze")
@@ -111,43 +115,30 @@ def unfreeze_agent(
                 "send the principal's unfreeze signature or an operator token",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        principal_id, frozen_at = check_unfreeze_signature(session, agent_id, body.signature)
+        principal_id = check_unfreeze_signature(session, agent_id, body.frozen_at, body.signature)
         actor = events.principal_actor(principal_id)
+        frozen_at = body.frozen_at
     agent = unfreeze(session, agent_id, actor=actor, now=now, frozen_at=frozen_at)
     session.commit()
-    return _view(session, agent)
+    return agent_view(session, agent)
 
 
-def _view(session: Session, agent: Agent) -> AgentView:
+def agent_view(session: Session, agent: Agent) -> AgentView:
+    """What both readers see: the operator (here and in the CLI) and the principal."""
     return AgentView(
         id=agent.id,
         principal_id=agent.principal_id,
         status=agent.status,
         frozen_at=agent.frozen_at.astimezone(dt.UTC) if agent.frozen_at else None,
         freeze_id=agent.freeze_id,
-        freeze_alerts=_freeze_alerts(session, agent),
+        freeze_alerts=[
+            AlertView(
+                id=row.id,
+                rule=row.rule,
+                severity=row.severity,
+                details=row.details,
+                created_at=row.created_at.astimezone(dt.UTC),
+            )
+            for row in freeze_alerts(session, agent)
+        ],
     )
-
-
-def _freeze_alerts(session: Session, agent: Agent) -> list[AlertView]:
-    """The alerts that caused the current freeze: those carrying its freeze_id.
-
-    A freeze by hand has none, and so has one from before freeze_id existed.
-    """
-    if agent.freeze_id is None:
-        return []
-    rows = session.scalars(
-        select(Alert)
-        .where(Alert.agent_id == agent.id, Alert.freeze_id == agent.freeze_id)
-        .order_by(Alert.rule, Alert.id)
-    )
-    return [
-        AlertView(
-            id=row.id,
-            rule=row.rule,
-            severity=row.severity,
-            details=row.details,
-            created_at=row.created_at.astimezone(dt.UTC),
-        )
-        for row in rows
-    ]

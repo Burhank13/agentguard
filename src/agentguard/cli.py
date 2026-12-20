@@ -6,6 +6,8 @@ private key: it signs locally and stores only the payload and signature.
 
 `agent pay` is different: it acts as the agent, signing a request with the agent's key and
 sending it to the gateway over HTTP. It never touches the database or any payment key.
+Likewise `agent show --key` and `agent unfreeze --key` act as the agent's principal,
+through the gateway, signing with the principal's key.
 """
 
 import datetime as dt
@@ -17,7 +19,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import anthropic
 import typer
@@ -29,7 +31,13 @@ from sqlalchemy.orm import Session
 
 from agentguard import __version__
 from agentguard.agent.loop import AnthropicModel, Model, ScriptedModel, ScriptedTurn
-from agentguard.agent_client import GatewayClient, GatewayUnreachable
+from agentguard.agent_client import (
+    GatewayClient,
+    GatewayReply,
+    GatewayUnreachable,
+    Send,
+    urllib_send,
+)
 from agentguard.anchoring.base import Anchor, AnchorError
 from agentguard.anchoring.check import AnchorCheck
 from agentguard.anchoring.factory import get_anchor
@@ -66,11 +74,17 @@ from agentguard.delegation.service import (
     verify_delegation,
 )
 from agentguard.demo.scenarios import SCENARIOS, DemoSetup
+from agentguard.gateway.agents import agent_view
 from agentguard.gateway.app import app as gateway_app
 from agentguard.monitor.breaker import BreakerError, unfreeze
 from agentguard.monitor.runner import PassResult, run_pass
 from agentguard.payments.default import get_payment_adapter
+from agentguard.principal_client import PrincipalClient
 from agentguard.spending import PaymentOutcomeUnknown
+
+DEFAULT_GATEWAY = "http://127.0.0.1:8000"
+# How the principal commands reach the gateway; tests swap it for an in-process app.
+_gateway_send: Send = urllib_send
 
 app = typer.Typer(
     help="AgentGuard: a trust layer for AI agents that spend money.", no_args_is_help=True
@@ -177,7 +191,7 @@ def agent_pay(
     amount_minor: Annotated[int, typer.Option(help="Amount in cents")],
     currency: Annotated[str, typer.Option(help="For example USD")],
     purpose: Annotated[str, typer.Option(help="For example travel")],
-    gateway: Annotated[str, typer.Option(help="Gateway address")] = "http://127.0.0.1:8000",
+    gateway: Annotated[str, typer.Option(help="Gateway address")] = DEFAULT_GATEWAY,
 ) -> None:
     """Ask the gateway to pay, as the agent. Exit code 0 if paid, 2 if not, 1 on error."""
     private_key = _read_private_key(key)
@@ -196,9 +210,7 @@ def agent_pay(
         _fail(f"cannot reach the gateway at {gateway}: {exc}")
 
     if reply.status_code not in (200, 202):  # 202: waiting for approval
-        detail = reply.body.get("detail", reply.body)
-        text = detail if isinstance(detail, str) else json.dumps(detail, sort_keys=True)
-        _fail(f"gateway refused the request (HTTP {reply.status_code}): {text}")
+        _fail_refused(reply)
 
     decision = reply.body
     typer.echo(f"request id: {decision['id']}")
@@ -212,26 +224,119 @@ def agent_pay(
         raise typer.Exit(code=2)
 
 
+PrincipalKeyOption = Annotated[
+    Path | None,
+    typer.Option(
+        help="The agent's principal's private key file: act as the principal, through the "
+        "gateway. Without it, act as the operator, in the database."
+    ),
+]
+GatewayOption = Annotated[str, typer.Option(help="Gateway address (with --key)")]
+
+
 @agent_app.command("show")
-def agent_show(agent_id: uuid.UUID) -> None:
-    """Print an agent's status, and since when it is frozen if it is."""
-    with _transaction() as session:
-        agent = session.get(Agent, agent_id)
-        if agent is None:
-            _fail(f"no agent with id {agent_id}")
-    typer.echo(f"agent id:  {agent.id}")
-    typer.echo(f"principal: {agent.principal_id}")
-    typer.echo(f"status:    {agent.status}")
-    if agent.frozen_at is not None:
-        typer.echo(f"frozen at: {format_timestamp(agent.frozen_at)}")
+def agent_show(
+    agent_id: uuid.UUID,
+    key: PrincipalKeyOption = None,
+    gateway: GatewayOption = DEFAULT_GATEWAY,
+) -> None:
+    """Print an agent's status and, if frozen, since when and the alerts behind it."""
+    if key is None:
+        with _transaction() as session:
+            agent = session.get(Agent, agent_id)
+            if agent is None:
+                _fail(f"no agent with id {agent_id}")
+            view = agent_view(session, agent).model_dump(mode="json")
+    else:
+        view = _read_as_principal(_principal_client(gateway, key), gateway, agent_id)
+    _print_agent(view)
 
 
 @agent_app.command("unfreeze")
-def agent_unfreeze(agent_id: uuid.UUID) -> None:
-    """Lift an agent's freeze, as the operator. Check why it was frozen first."""
-    with _transaction() as session:
-        unfreeze(session, agent_id, actor=events.CLI, now=_now())
+def agent_unfreeze(
+    agent_id: uuid.UUID,
+    key: PrincipalKeyOption = None,
+    gateway: GatewayOption = DEFAULT_GATEWAY,
+    yes: Annotated[
+        bool, typer.Option("--yes", help="With --key: do not ask before lifting the freeze")
+    ] = False,
+) -> None:
+    """Lift an agent's freeze. Check why it was frozen first (`agent show`).
+
+    With --key, as the principal: shows the freeze and why, asks, then signs the unfreeze
+    for exactly the freeze shown. If it was lifted and frozen again meanwhile, nothing is
+    lifted: run it again to see the new freeze.
+    """
+    if key is None:
+        with _transaction() as session:
+            unfreeze(session, agent_id, actor=events.CLI, now=_now())
+        typer.echo(f"unfrozen: {agent_id}")
+        return
+
+    client = _principal_client(gateway, key)
+    view = _read_as_principal(client, gateway, agent_id)
+    _print_agent(view)
+    if view["status"] != "frozen":
+        _fail(f"agent {agent_id} is not frozen")
+    if not yes:
+        typer.confirm("Lift this freeze?", abort=True)
+    frozen_at = dt.datetime.fromisoformat(view["frozen_at"])
+    reply = _call_gateway(gateway, lambda: client.unfreeze_agent(agent_id, frozen_at))
+    if reply.body.get("problem") == "FROZEN_AGAIN":
+        _fail(f"{reply.body['detail']}. Nothing was lifted: run this again to see the new freeze.")
+    if reply.status_code != 200:
+        _fail_refused(reply)
     typer.echo(f"unfrozen: {agent_id}")
+
+
+def _principal_client(gateway: str, key: Path) -> PrincipalClient:
+    try:
+        return PrincipalClient(gateway, _read_private_key(key), send=_gateway_send, now=_now)
+    except ValueError as exc:  # an unusable gateway URL
+        _fail(str(exc))
+
+
+def _read_as_principal(
+    client: PrincipalClient, gateway: str, agent_id: uuid.UUID
+) -> dict[str, Any]:
+    reply = _call_gateway(gateway, lambda: client.read_agent(agent_id))
+    if reply.status_code != 200:
+        _fail_refused(reply)
+    return reply.body
+
+
+def _call_gateway(gateway: str, call: Callable[[], GatewayReply]) -> GatewayReply:
+    try:
+        return call()
+    except GatewayUnreachable as exc:
+        _fail(f"cannot reach the gateway at {gateway}: {exc}")
+
+
+def _fail_refused(reply: GatewayReply) -> NoReturn:
+    detail = reply.body.get("detail", reply.body)
+    text = detail if isinstance(detail, str) else json.dumps(detail, sort_keys=True)
+    _fail(f"gateway refused the request (HTTP {reply.status_code}): {text}")
+
+
+def _print_agent(view: dict[str, Any]) -> None:
+    """An agent as `agent_view` shows it (the JSON form), from either source."""
+    typer.echo(f"agent id:  {view['id']}")
+    typer.echo(f"principal: {view['principal_id']}")
+    typer.echo(f"status:    {view['status']}")
+    if view["frozen_at"] is None:
+        return
+    # The exact form an unfreeze signature covers.
+    typer.echo(f"frozen at: {format_timestamp(dt.datetime.fromisoformat(view['frozen_at']))}")
+    if view["freeze_id"] is not None:
+        typer.echo(f"freeze id: {view['freeze_id']}")
+    alerts = view["freeze_alerts"]
+    if not alerts:
+        typer.echo("why:       no alerts linked to this freeze (frozen by hand)")
+        return
+    typer.echo("why:")
+    for alert in alerts:
+        details = json.dumps(alert["details"], sort_keys=True, separators=(",", ":"))
+        typer.echo(f"  {alert['rule']} ({alert['severity']}): {details}")
 
 
 @delegation_app.command("issue")

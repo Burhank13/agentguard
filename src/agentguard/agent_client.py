@@ -48,6 +48,32 @@ def urllib_send(method: str, url: str, headers: dict[str, str], body: bytes) -> 
         raise GatewayUnreachable(str(reason)) from None
 
 
+def gateway_base_url(url: str) -> str:
+    """`scheme://host:port` from a gateway URL; ValueError for anything else."""
+    parts = urlsplit(url)
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.netloc
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        # A path prefix would change the path the gateway sees, breaking the signature.
+        raise ValueError("gateway URL must look like http://host:port, with no path")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def parse_reply(status: int, raw: bytes) -> GatewayReply:
+    """The reply as a JSON object; anything else is wrapped as {"detail": ...}."""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = raw.decode("utf-8", "replace")
+    if not isinstance(parsed, dict):
+        parsed = {"detail": parsed}
+    return GatewayReply(status, parsed)
+
+
 class GatewayClient:
     def __init__(
         self,
@@ -57,17 +83,7 @@ class GatewayClient:
         *,
         send: Send = urllib_send,
     ) -> None:
-        parts = urlsplit(base_url)
-        if (
-            parts.scheme not in ("http", "https")
-            or not parts.netloc
-            or parts.path not in ("", "/")
-            or parts.query
-            or parts.fragment
-        ):
-            # A path prefix would change the path the gateway sees, breaking the signature.
-            raise ValueError("gateway URL must look like http://host:port, with no path")
-        self._base_url = f"{parts.scheme}://{parts.netloc}"
+        self._base_url = gateway_base_url(base_url)
         self._agent_id = agent_id
         self._private_key = private_key
         self._send = send
@@ -99,10 +115,4 @@ class GatewayClient:
         )
         headers["Content-Type"] = "application/json"
         status, raw = self._send("POST", self._base_url + path, headers, body)
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            parsed = raw.decode("utf-8", "replace")
-        if not isinstance(parsed, dict):
-            parsed = {"detail": parsed}
-        return GatewayReply(status, parsed)
+        return parse_reply(status, raw)

@@ -54,6 +54,7 @@ def approval_error(request: Request, exc: ApprovalError) -> JSONResponse:
 _STATUS_FOR_BREAKER_PROBLEM = {
     BreakerProblem.NOT_FOUND: status.HTTP_404_NOT_FOUND,
     BreakerProblem.NOT_FROZEN: status.HTTP_409_CONFLICT,
+    BreakerProblem.FROZEN_AGAIN: status.HTTP_409_CONFLICT,
     BreakerProblem.BAD_SIGNATURE: status.HTTP_403_FORBIDDEN,
     # As for agent requests: sign again, now, in the right form.
     BreakerProblem.MALFORMED: status.HTTP_401_UNAUTHORIZED,

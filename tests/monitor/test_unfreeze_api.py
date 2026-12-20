@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from agentguard.config import Settings, get_settings
 from agentguard.core.crypto import generate_keypair
+from agentguard.core.hashchain import format_timestamp
 from agentguard.db.models import Agent, Alert
 from agentguard.db.session import get_session
 from agentguard.gateway.actions import get_payment_adapter
@@ -61,9 +62,13 @@ def unfreeze_request(
     agent_id: uuid.UUID,
     *,
     signature: str | None = None,
+    frozen_at: dt.datetime = NOW,
     headers: dict[str, str] | None = None,
 ) -> httpx.Response:
-    body = None if signature is None else {"signature": signature}
+    """POST an unfreeze; with a signature, the body also names the freeze it was made for."""
+    body = None
+    if signature is not None:
+        body = {"signature": signature, "frozen_at": format_timestamp(frozen_at)}
     return client.post(f"/agents/{agent_id}/unfreeze", json=body, headers=headers)
 
 
@@ -163,12 +168,31 @@ def test_replayed_signature_cannot_lift_a_later_freeze(
     ok(unfreeze_request(client, frozen.agent.id, signature=old))
     freeze(app_session, frozen.agent.id, reason="velocity", actor="gateway", now=LATER)
 
-    assert problem(unfreeze_request(client, frozen.agent.id, signature=old), 403) == (
-        "BAD_SIGNATURE"
+    # Sent as what it is, a signature for the freeze at NOW: a clear "frozen again".
+    response = unfreeze_request(client, frozen.agent.id, signature=old)
+    assert problem(response, 409) == "FROZEN_AGAIN"
+    assert response.json()["detail"] == (
+        f"agent {frozen.agent.id} was frozen again at 2026-12-09T12:30:00.000000Z; this "
+        "unfreeze was signed for the freeze at 2026-12-09T12:00:00.000000Z"
     )
+    # Passed off as made for the new freeze: the principal never signed that.
+    response = unfreeze_request(client, frozen.agent.id, signature=old, frozen_at=LATER)
+    assert problem(response, 403) == "BAD_SIGNATURE"
     assert status_of(app_session, frozen) == "frozen"
     # A signature for the new freeze works.
-    ok(unfreeze_request(client, frozen.agent.id, signature=principal_signs(frozen, LATER)))
+    new = principal_signs(frozen, LATER)
+    ok(unfreeze_request(client, frozen.agent.id, signature=new, frozen_at=LATER))
+
+
+def test_frozen_again_is_only_told_to_the_principal(
+    client: TestClient, frozen: World, app_session: Session
+) -> None:
+    """Someone without the key learns nothing about the agent's freezes."""
+    unfreeze(app_session, frozen.agent.id, actor="cli", now=LATER)
+    freeze(app_session, frozen.agent.id, reason="velocity", actor="gateway", now=LATER)
+    forged = sign_unfreeze(frozen.agent.id, NOW, generate_keypair().private_key)
+    response = unfreeze_request(client, frozen.agent.id, signature=forged)
+    assert problem(response, 403) == "BAD_SIGNATURE"
 
 
 @pytest.mark.parametrize("proof", ["signature", "operator"])
@@ -184,11 +208,22 @@ def test_unfreezing_an_unknown_agent_is_404(client: TestClient) -> None:
     assert problem(unfreeze_request(client, uuid.uuid4(), headers=OPERATOR), 404) == "NOT_FOUND"
 
 
-def test_extra_fields_are_refused(client: TestClient, frozen: World) -> None:
-    response = client.post(
-        f"/agents/{frozen.agent.id}/unfreeze",
-        json={"signature": principal_signs(frozen), "frozen_at": "2030-01-01T00:00:00Z"},
-    )
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"agent_id": "00000000-0000-0000-0000-000000000000"},  # an extra field
+        {"frozen_at": None},  # which freeze it was signed for is required
+        {"frozen_at": "2026-12-09T12:00:00"},  # without a timezone
+        {"frozen_at": "yesterday"},
+    ],
+)
+def test_malformed_unfreeze_bodies_are_refused(
+    client: TestClient, frozen: World, changes: dict[str, Any]
+) -> None:
+    body = {"signature": principal_signs(frozen), "frozen_at": "2026-12-09T12:00:00.000000Z"}
+    body.update(changes)
+    body = {key: value for key, value in body.items() if value is not None}
+    response = client.post(f"/agents/{frozen.agent.id}/unfreeze", json=body)
     assert response.status_code == 422
 
 
@@ -257,7 +292,8 @@ def test_monitor_freeze_shows_its_alerts_and_the_principal_lifts_it(
 
     shown = dt.datetime.fromisoformat(view["frozen_at"])
     signature = sign_unfreeze(world.agent.id, shown, world.principal_keys.private_key)
-    assert ok(unfreeze_request(client, world.agent.id, signature=signature))["status"] == "active"
+    response = unfreeze_request(client, world.agent.id, signature=signature, frozen_at=shown)
+    assert ok(response)["status"] == "active"
 
 
 def test_only_the_alerts_of_the_current_freeze_are_shown(

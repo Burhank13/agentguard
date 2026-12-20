@@ -34,7 +34,7 @@ from agentguard.core.crypto import sign, verify
 from agentguard.core.hashchain import format_timestamp
 from agentguard.core.request_signing import MAX_CLOCK_SKEW, RequestSignatureError, parse_timestamp
 from agentguard.core.request_signing import format_timestamp as format_signed_at
-from agentguard.db.models import Agent, Principal
+from agentguard.db.models import Agent, Alert, Principal
 
 MAX_REASON_LENGTH = 200
 
@@ -45,7 +45,8 @@ HEADER_PRINCIPAL_SIGNATURE = "X-Principal-Signature"
 
 class Problem(StrEnum):
     NOT_FOUND = "NOT_FOUND"
-    NOT_FROZEN = "NOT_FROZEN"  # nothing to unfreeze, or frozen again since it was signed
+    NOT_FROZEN = "NOT_FROZEN"  # nothing to unfreeze
+    FROZEN_AGAIN = "FROZEN_AGAIN"  # frozen, but not the freeze the unfreeze was signed for
     BAD_SIGNATURE = "BAD_SIGNATURE"
     MALFORMED = "MALFORMED"  # signed_at is not in the accepted form
     STALE_TIMESTAMP = "STALE_TIMESTAMP"  # a read signed too long ago (or in the future)
@@ -95,8 +96,9 @@ def unfreeze(
 ) -> Agent:
     """Lift the agent's freeze. Raises NOT_FROZEN if it is not frozen.
 
-    `frozen_at`, if given, names the freeze to lift (the one a signature was made for):
-    if the agent has been unfrozen and frozen again since, that is NOT_FROZEN too.
+    `frozen_at`, if given, names the freeze to lift (the one a signature was made for). If
+    the freeze in place began at another time (the agent was unfrozen and frozen again
+    since), that is FROZEN_AGAIN and nothing is lifted. Checked here, under the lock.
     """
     agent = lock_agent(session, agent_id)
     lifted = agent.frozen_at
@@ -104,7 +106,9 @@ def unfreeze(
         raise BreakerError(Problem.NOT_FROZEN, f"agent {agent_id} is not frozen")
     if frozen_at is not None and lifted != frozen_at:
         raise BreakerError(
-            Problem.NOT_FROZEN, f"agent {agent_id} was frozen again since that was signed"
+            Problem.FROZEN_AGAIN,
+            f"agent {agent_id} was frozen again at {format_timestamp(lifted)}; this unfreeze "
+            f"was signed for the freeze at {format_timestamp(frozen_at)}",
         )
     agent.status = "active"
     agent.frozen_at = None
@@ -112,6 +116,21 @@ def unfreeze(
     session.flush()
     events.agent_unfrozen(session, agent, lifted=lifted, unfrozen_at=now, actor=actor)
     return agent
+
+
+def freeze_alerts(session: Session, agent: Agent) -> list[Alert]:
+    """The alerts that caused the agent's current freeze: those carrying its freeze_id.
+
+    None for an active agent, a freeze by hand, or a freeze from before migration 0011.
+    """
+    if agent.freeze_id is None:
+        return []
+    query = (
+        select(Alert)
+        .where(Alert.agent_id == agent.id, Alert.freeze_id == agent.freeze_id)
+        .order_by(Alert.rule, Alert.id)
+    )
+    return list(session.scalars(query))
 
 
 def unfreeze_bytes(agent_id: uuid.UUID, frozen_at: dt.datetime) -> bytes:
@@ -131,23 +150,23 @@ def sign_unfreeze(agent_id: uuid.UUID, frozen_at: dt.datetime, principal_private
 
 
 def check_unfreeze_signature(
-    session: Session, agent_id: uuid.UUID, signature: str
-) -> tuple[uuid.UUID, dt.datetime]:
-    """Check `signature` is the agent's principal lifting its current freeze.
+    session: Session, agent_id: uuid.UUID, frozen_at: dt.datetime, signature: str
+) -> uuid.UUID:
+    """Check `signature` is the agent's principal lifting the freeze that began at
+    `frozen_at`. Returns the principal's id.
 
-    Returns (principal id, the freeze's frozen_at), to pass on to `unfreeze`, which checks
-    again under the lock that it is still that freeze.
+    Only who signed, and for which freeze: whether that freeze is still the one in place
+    is for `unfreeze(..., frozen_at=)` to say, under the lock (NOT_FROZEN, FROZEN_AGAIN).
+    The signature comes first, so only the principal learns the agent's state this way.
     """
-    agent = session.get(Agent, agent_id, populate_existing=True)
+    agent = session.get(Agent, agent_id)
     if agent is None:
         raise BreakerError(Problem.NOT_FOUND, f"no agent {agent_id}")
-    if agent.status != "frozen" or agent.frozen_at is None:
-        raise BreakerError(Problem.NOT_FROZEN, f"agent {agent_id} is not frozen")
     principal = session.get(Principal, agent.principal_id)
-    message = unfreeze_bytes(agent.id, agent.frozen_at)
+    message = unfreeze_bytes(agent.id, frozen_at)
     if principal is None or not verify(principal.public_key, message, signature):
         raise BreakerError(Problem.BAD_SIGNATURE, "unfreeze not signed by the agent's principal")
-    return principal.id, agent.frozen_at
+    return principal.id
 
 
 def read_agent_bytes(agent_id: uuid.UUID, signed_at: str) -> bytes:
