@@ -24,3 +24,6 @@ anchor_tokens.jsonl
 .idea/
 .DS_Store
 Thumbs.db
+
+# `agentguard demo seed` keys (the .key files are ignored anyway)
+demo-keys/

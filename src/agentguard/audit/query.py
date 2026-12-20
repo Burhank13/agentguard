@@ -45,19 +45,21 @@ def read_entries(
     # before from_seq, and later entries refer back to them.
     start = from_seq if agent_id is None else 1
     query = select(AuditLogEntry).where(AuditLogEntry.seq >= start).order_by(AuditLogEntry.seq)
-    stream: Iterable[AuditEntry] = (
-        row.to_entry() for row in session.scalars(query.execution_options(yield_per=READ_BATCH))
-    )
+    rows = session.scalars(query.execution_options(yield_per=READ_BATCH))
+    stream: Iterable[AuditEntry] = (row.to_entry() for row in rows)
     if agent_id is not None:
         stream = related_to_agent(stream, agent_id)
 
     found: list[AuditEntry] = []
-    for entry in stream:
-        if entry.seq < from_seq:
-            continue
-        found.append(entry)
-        if len(found) > limit:  # one extra tells us whether there is a next page
-            break
+    try:
+        for entry in stream:
+            if entry.seq < from_seq:
+                continue
+            found.append(entry)
+            if len(found) > limit:  # one extra tells us whether there is a next page
+                break
+    finally:
+        rows.close()  # a full page stops early: release the server-side cursor now
     if len(found) > limit:
         return Page(found[:limit], next_from_seq=found[limit].seq)
     return Page(found, next_from_seq=None)

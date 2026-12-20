@@ -149,19 +149,23 @@ def verify_log(session: Session, anchor: Anchor | None = None) -> AuditReport:
     """
     events = _Events()
 
+    rows = session.scalars(
+        select(AuditLogEntry).order_by(AuditLogEntry.seq).execution_options(yield_per=READ_BATCH)
+    )
+
     def entries() -> Iterator[AuditEntry]:
         """Stream the log in batches, noting each event on the way past."""
-        rows = session.scalars(
-            select(AuditLogEntry)
-            .order_by(AuditLogEntry.seq)
-            .execution_options(yield_per=READ_BATCH)
-        )
         for row in rows:
             entry = row.to_entry()
             events.record(entry)
             yield entry
 
-    chain = verify_chain(entries())
+    try:
+        chain = verify_chain(entries())
+    finally:
+        # The chain check stops reading at a break. Close the stream now rather than
+        # leaving its server-side cursor open until garbage collection.
+        rows.close()
     anchors = check_anchors(session, anchor) if anchor is not None else None
     if not chain.ok:
         # The noted events are not trusted.

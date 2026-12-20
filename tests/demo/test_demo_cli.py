@@ -1,6 +1,8 @@
 """`agentguard demo run`: choosing the model, exit codes and errors. No database needed:
 the scenario itself is replaced, so only the command's own logic runs."""
 
+import subprocess
+import sys
 from pathlib import Path
 
 import anthropic
@@ -13,6 +15,7 @@ from agentguard.agent.loop import AnthropicModel, ScriptedModel
 from agentguard.anchoring.base import AnchorError
 from agentguard.anchoring.local_file import LocalFileAnchor
 from agentguard.config import Settings
+from agentguard.demo import SCENARIO_NAMES, scenarios
 from agentguard.demo.scenarios import DemoSetup
 
 runner = CliRunner()
@@ -28,7 +31,7 @@ def use_scenario(monkeypatch: pytest.MonkeyPatch, result: bool | Exception) -> l
             raise result
         return result
 
-    monkeypatch.setitem(cli.SCENARIOS, "happy", fake)
+    monkeypatch.setitem(scenarios.SCENARIOS, "happy", fake)
     return calls
 
 
@@ -116,3 +119,18 @@ def test_the_payment_provider_is_shown(
     assert shown in result.output
     if key:
         assert key not in result.output
+
+
+def test_the_listed_scenario_names_are_the_scenarios() -> None:
+    """The CLI lists SCENARIO_NAMES without importing the scenarios; keep them in step."""
+    assert tuple(scenarios.SCENARIOS) == SCENARIO_NAMES
+
+
+def test_the_cli_does_not_load_the_anthropic_sdk() -> None:
+    """Loading it took ~5 s on every command (found in the fresh-clone dry run). Only the
+    demo commands need it, and they import it themselves."""
+    code = "import sys, agentguard.cli; print('anthropic' in sys.modules)"
+    out = subprocess.run(  # noqa: S603 (fixed code, this test's own Python)
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    ).stdout
+    assert out.strip() == "False"

@@ -18,9 +18,8 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn
 
-import anthropic
 import typer
 from pydantic import ValidationError
 from sqlalchemy import create_engine
@@ -29,7 +28,6 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from agentguard import __version__
-from agentguard.agent.loop import AnthropicModel, Model, ScriptedModel, ScriptedTurn
 from agentguard.agent_client import (
     GatewayClient,
     GatewayReply,
@@ -73,7 +71,7 @@ from agentguard.delegation.service import (
     sign_delegation,
     verify_delegation,
 )
-from agentguard.demo.scenarios import SCENARIOS, DemoSetup
+from agentguard.demo import SCENARIO_NAMES
 from agentguard.gateway.agents import agent_view
 from agentguard.gateway.app import app as gateway_app
 from agentguard.monitor.breaker import BreakerError, unfreeze
@@ -85,6 +83,12 @@ from agentguard.spending import PaymentOutcomeUnknown
 DEFAULT_GATEWAY = "http://127.0.0.1:8000"
 # How the principal commands reach the gateway; tests swap it for an in-process app.
 _gateway_send: Send = urllib_send
+
+if TYPE_CHECKING:
+    # Only the demo commands need these, and they import them when they run: the Anthropic
+    # SDK alone takes seconds to load, which every other command would otherwise pay.
+    from agentguard.agent.loop import Model, ScriptedTurn
+    from agentguard.demo.seed import SeedResult
 
 app = typer.Typer(
     help="AgentGuard: a trust layer for AI agents that spend money.", no_args_is_help=True
@@ -604,9 +608,72 @@ def monitor_run(
         typer.echo("stopped")
 
 
+@demo_app.command("seed")
+def demo_seed(
+    keys_dir: Annotated[
+        Path, typer.Option(help="Where to save the demo's private keys (a folder per run)")
+    ] = Path("demo-keys"),
+) -> None:
+    """Fill the database with a ready-to-demo state: a principal, two agents, payments
+    paid, denied and waiting for approval, an agent frozen by the monitor, and the log
+    anchored (if ANCHOR_TYPE is set). Each run adds a new set; nothing is replaced.
+    """
+    from agentguard.demo import seed as seeding  # brings in the agent and the Anthropic SDK
+
+    settings = get_settings()
+    try:
+        result = seeding.seed(
+            get_session_factory(),
+            gateway_app,
+            settings,
+            keys_dir=keys_dir,
+            anchor=_anchor_or_none(),
+            now=_now(),
+        )
+    except seeding.SeedError as exc:
+        _fail(f"the demo state is not as intended: {exc}")
+    except AnchorError as exc:
+        _fail(f"anchoring failed: {exc}")
+    except OperationalError:
+        _fail("cannot reach the database; is `docker compose up -d` running?")
+    _print_seed(result, settings)
+
+
+def _print_seed(result: "SeedResult", settings: Settings) -> None:
+    payments = "Stripe test mode" if settings.payment_adapter == "stripe_test" else "mock"
+    typer.echo(f"Seeded demo set {result.tag} (payments: {payments})")
+    typer.echo(f"  principal      {result.principal_id}  key {result.principal_key_file}")
+    for agent, story in (
+        (result.travel, "2 paid, 1 denied, 1 waiting for approval"),
+        (result.office, "1 paid, then denied until the monitor froze it"),
+    ):
+        typer.echo(f"  {agent.name:<14} {agent.agent_id}  key {agent.key_file}")
+        typer.echo(f"  {'':<14} {story}")
+    typer.echo(
+        f"  waiting        request {result.waiting_id}, decide before "
+        f"{_format_time(result.waiting_until)} (APPROVAL_TTL_SECONDS="
+        f"{int(settings.approval_ttl.total_seconds())})"
+    )
+    if result.anchored is None:
+        typer.echo("  not anchored   ANCHOR_TYPE=none")
+    else:
+        anchored = result.anchored
+        typer.echo(
+            f"  anchored       seq {anchored.from_seq}..{anchored.to_seq} ({anchored.anchor_type})"
+        )
+    principal_key = result.principal_key_file
+    office = result.office.agent_id
+    typer.echo("Next:")
+    typer.echo(
+        "  uv run uvicorn agentguard.gateway.app:app   # then http://127.0.0.1:8000/dashboard"
+    )
+    typer.echo(f"  uv run agentguard agent show {office} --key {principal_key}")
+    typer.echo(f"  uv run agentguard agent unfreeze {office} --key {principal_key}")
+
+
 @demo_app.command("run")
 def demo_run(
-    scenario: Annotated[str, typer.Argument(help=f"One of: {', '.join(SCENARIOS)}")],
+    scenario: Annotated[str, typer.Argument(help=f"One of: {', '.join(SCENARIO_NAMES)}")],
     scripted: Annotated[
         bool, typer.Option(help="Play a fixed script instead of calling Claude (no API key)")
     ] = False,
@@ -616,6 +683,10 @@ def demo_run(
 
     Exit code 0 if every check passed, 2 if one failed, 1 on error.
     """
+    import anthropic
+
+    from agentguard.demo.scenarios import SCENARIOS, DemoSetup
+
     run = SCENARIOS.get(scenario)
     if run is None:
         _fail(f"unknown scenario {scenario!r}; choose from {', '.join(SCENARIOS)}")
@@ -652,12 +723,18 @@ def demo_run(
         raise typer.Exit(code=2)
 
 
-def _demo_model(settings: Settings, *, scripted: bool) -> Callable[[Sequence[ScriptedTurn]], Model]:
+def _demo_model(
+    settings: Settings, *, scripted: bool
+) -> "Callable[[Sequence[ScriptedTurn]], Model]":
     """How a scenario gets its model: a script player, or Claude (which ignores the script)."""
+    import anthropic
+
+    from agentguard.agent.loop import AnthropicModel, ScriptedModel
+
     if scripted:
         return ScriptedModel
 
-    def claude(script: Sequence[ScriptedTurn]) -> Model:
+    def claude(script: "Sequence[ScriptedTurn]") -> "Model":
         key = settings.anthropic_api_key
         client = anthropic.Anthropic(api_key=key.get_secret_value() if key else None)
         return AnthropicModel(client, settings.agent_model)
