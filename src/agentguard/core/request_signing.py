@@ -93,7 +93,7 @@ def string_to_sign(
         raise RequestSignatureError(Problem.MALFORMED, "method must be uppercase letters")
     if len(path) > MAX_PATH_LENGTH or not _PATH.fullmatch(path):
         raise RequestSignatureError(Problem.MALFORMED, "path must be printable ASCII without |")
-    _parse_timestamp(timestamp)
+    parse_timestamp(timestamp)
     _check_nonce(nonce)
     body_hash = hashlib.sha256(body).hexdigest()
     fields = (SCHEME, str(agent_id), method, path, timestamp, nonce, body_hash)
@@ -140,7 +140,7 @@ def parse_headers(headers: Mapping[str, str]) -> SignedHeaders:
         # One accepted spelling per id: lowercase with hyphens.
         raise RequestSignatureError(Problem.MALFORMED, f"{HEADER_AGENT_ID} is not canonical")
 
-    timestamp = _parse_timestamp(required(HEADER_TIMESTAMP))
+    timestamp = parse_timestamp(required(HEADER_TIMESTAMP))
     nonce = required(HEADER_NONCE)
     _check_nonce(nonce)
     return SignedHeaders(agent_id, timestamp, nonce, required(HEADER_SIGNATURE))
@@ -174,7 +174,8 @@ def verify_request(
     return VerifiedRequest(signed.agent_id, signed.timestamp, signed.nonce)
 
 
-def _parse_timestamp(text: str) -> dt.datetime:
+def parse_timestamp(text: str) -> dt.datetime:
+    """Read a timestamp in the one accepted form (see `format_timestamp`)."""
     if not _TIMESTAMP.fullmatch(text):
         raise RequestSignatureError(
             Problem.MALFORMED, "timestamp must look like 2026-01-31T09:00:00Z"

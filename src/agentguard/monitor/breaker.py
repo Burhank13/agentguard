@@ -12,6 +12,11 @@ approvals alone: approving one re-checks the policy, so it is rejected while fro
 Each freeze is identified by its `frozen_at`. The principal signs that together with the
 agent id, so a signature that lifted one freeze is useless against any later one.
 
+To learn the `frozen_at` (and why the agent was frozen) the principal reads the agent,
+signing `{"action":"read_agent","agent_id":…,"signed_at":…}`: `sign_read_agent` and
+`check_read_signature`. Same clock window as agent requests; no nonce, because a read
+changes nothing, so a replay within the window only shows what the signer already saw.
+
 Both take the agent row lock, so a freeze and an unfreeze never interleave; the audit
 lock is taken after it, as everywhere. Functions here flush but never commit.
 """
@@ -27,15 +32,23 @@ from agentguard.audit import events
 from agentguard.core.canonical import canonical_json
 from agentguard.core.crypto import sign, verify
 from agentguard.core.hashchain import format_timestamp
+from agentguard.core.request_signing import MAX_CLOCK_SKEW, RequestSignatureError, parse_timestamp
+from agentguard.core.request_signing import format_timestamp as format_signed_at
 from agentguard.db.models import Agent, Principal
 
 MAX_REASON_LENGTH = 200
+
+# Headers carrying a principal's read signature on `GET /agents/{id}`.
+HEADER_SIGNED_AT = "X-Signed-At"
+HEADER_PRINCIPAL_SIGNATURE = "X-Principal-Signature"
 
 
 class Problem(StrEnum):
     NOT_FOUND = "NOT_FOUND"
     NOT_FROZEN = "NOT_FROZEN"  # nothing to unfreeze, or frozen again since it was signed
     BAD_SIGNATURE = "BAD_SIGNATURE"
+    MALFORMED = "MALFORMED"  # signed_at is not in the accepted form
+    STALE_TIMESTAMP = "STALE_TIMESTAMP"  # a read signed too long ago (or in the future)
 
 
 class BreakerError(Exception):
@@ -125,6 +138,47 @@ def check_unfreeze_signature(
     if principal is None or not verify(principal.public_key, message, signature):
         raise BreakerError(Problem.BAD_SIGNATURE, "unfreeze not signed by the agent's principal")
     return principal.id, agent.frozen_at
+
+
+def read_agent_bytes(agent_id: uuid.UUID, signed_at: str) -> bytes:
+    """What a principal signs to read its agent: the agent and when they signed."""
+    return canonical_json(
+        {"action": "read_agent", "agent_id": str(agent_id), "signed_at": signed_at}
+    )
+
+
+def sign_read_agent(
+    agent_id: uuid.UUID, principal_private_key: str, *, now: dt.datetime
+) -> dict[str, str]:
+    """Principal side: the headers to send with `GET /agents/{agent_id}`."""
+    signed_at = format_signed_at(now)
+    signature = sign(principal_private_key, read_agent_bytes(agent_id, signed_at))
+    return {HEADER_SIGNED_AT: signed_at, HEADER_PRINCIPAL_SIGNATURE: signature}
+
+
+def check_read_signature(
+    session: Session, agent_id: uuid.UUID, signed_at: str, signature: str, *, now: dt.datetime
+) -> None:
+    """Check `signature` is the agent's principal asking to read it, within the window.
+
+    The signature is checked before the time, as for agent requests, so a caller without
+    the key learns nothing beyond "bad signature".
+    """
+    try:
+        signed_moment = parse_timestamp(signed_at)
+    except RequestSignatureError as exc:
+        raise BreakerError(Problem.MALFORMED, str(exc)) from None
+    agent = session.get(Agent, agent_id)
+    if agent is None:
+        raise BreakerError(Problem.NOT_FOUND, f"no agent {agent_id}")
+    principal = session.get(Principal, agent.principal_id)
+    message = read_agent_bytes(agent.id, signed_at)
+    if principal is None or not verify(principal.public_key, message, signature):
+        raise BreakerError(Problem.BAD_SIGNATURE, "read not signed by the agent's principal")
+    if abs(now - signed_moment) > MAX_CLOCK_SKEW:
+        raise BreakerError(
+            Problem.STALE_TIMESTAMP, f"signed_at must be within {MAX_CLOCK_SKEW} of server time"
+        )
 
 
 def lock_agent(session: Session, agent_id: uuid.UUID) -> Agent:

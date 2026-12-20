@@ -1,4 +1,4 @@
-"""GET /agents/{id} and POST /agents/{id}/unfreeze: who may lift a freeze."""
+"""GET /agents/{id} and POST /agents/{id}/unfreeze: who may read an agent, and lift a freeze."""
 
 import datetime as dt
 import secrets
@@ -13,14 +13,23 @@ from pydantic import SecretStr
 from sqlalchemy.orm import Session
 
 from agentguard.config import Settings, get_settings
-from agentguard.db.models import Agent
+from agentguard.core.crypto import generate_keypair
+from agentguard.db.models import Agent, Alert
 from agentguard.db.session import get_session
 from agentguard.gateway.actions import get_payment_adapter
 from agentguard.gateway.agent_auth import utc_now
 from agentguard.gateway.app import app
-from agentguard.monitor.breaker import freeze, sign_unfreeze, unfreeze
+from agentguard.monitor.breaker import (
+    HEADER_PRINCIPAL_SIGNATURE,
+    HEADER_SIGNED_AT,
+    freeze,
+    sign_read_agent,
+    sign_unfreeze,
+    unfreeze,
+)
 from agentguard.payments.mock import MockPaymentAdapter
 from tests.conftest import audit_events
+from tests.monitor.test_runner import attack
 from tests.test_api_pay import NOW, Clock, World
 
 pytestmark = pytest.mark.db
@@ -88,11 +97,12 @@ def test_operator_reads_a_frozen_agent(client: TestClient, frozen: World) -> Non
         "principal_id": str(frozen.agent.principal_id),
         "status": "frozen",
         "frozen_at": "2026-12-09T12:00:00Z",
+        "freeze_alerts": [],  # frozen by hand, not by the monitor
     }
 
 
 @pytest.mark.parametrize(("headers", "code"), [({}, 401), ({"Authorization": "Bearer x"}, 403)])
-def test_reading_needs_the_operator(
+def test_reading_needs_proof(
     client: TestClient, world: World, headers: dict[str, str], code: int
 ) -> None:
     assert client.get(f"/agents/{world.agent.id}", headers=headers).status_code == code
@@ -188,4 +198,211 @@ def test_unfreeze_after_operator_already_did_is_409(
     unfreeze(app_session, frozen.agent.id, actor="cli", now=LATER)
     assert problem(unfreeze_request(client, frozen.agent.id, signature=signature), 409) == (
         "NOT_FROZEN"
+    )
+
+
+def principal_reads(
+    client: TestClient, world: World, clock: Clock, *, at: dt.datetime | None = None
+) -> httpx.Response:
+    """The principal signs a read at `at`, by default the gateway's current time."""
+    when = clock.now if at is None else at
+    headers = sign_read_agent(world.agent.id, world.principal_keys.private_key, now=when)
+    return client.get(f"/agents/{world.agent.id}", headers=headers)
+
+
+def add_alert(session: Session, world: World, *, at: dt.datetime, rule: str) -> Alert:
+    row = Alert(
+        id=uuid.uuid4(),
+        agent_id=world.agent.id,
+        rule=rule,
+        severity="high",
+        details={"subject": ""},
+        created_at=at,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+# --- reading, signed by the principal: what they see -------------------------------------
+
+
+def test_principal_reads_an_active_agent(client: TestClient, world: World, clock: Clock) -> None:
+    view = ok(principal_reads(client, world, clock))
+    assert (view["status"], view["frozen_at"], view["freeze_alerts"]) == ("active", None, [])
+
+
+def test_principal_reads_a_frozen_agent(client: TestClient, frozen: World, clock: Clock) -> None:
+    view = ok(principal_reads(client, frozen, clock))
+    assert (view["status"], view["frozen_at"]) == ("frozen", "2026-12-09T12:00:00Z")
+
+
+def test_monitor_freeze_shows_its_alerts_and_the_principal_lifts_it(
+    client: TestClient, world: World, clock: Clock
+) -> None:
+    """The whole human path: the monitor freezes, the principal reads why, then signs the
+    unfreeze for exactly the freeze they were shown."""
+    for _ in range(5):
+        attack(client, world, clock)
+    clock.now += dt.timedelta(minutes=5)
+
+    view = ok(principal_reads(client, world, clock))
+    assert view["status"] == "frozen"
+    [alert] = view["freeze_alerts"]
+    assert (alert["rule"], alert["severity"]) == ("repeated_denials", "high")
+    assert alert["details"]["merchants"] == ["evil.example"]
+    assert alert["created_at"] == view["frozen_at"]
+
+    shown = dt.datetime.fromisoformat(view["frozen_at"])
+    signature = sign_unfreeze(world.agent.id, shown, world.principal_keys.private_key)
+    assert ok(unfreeze_request(client, world.agent.id, signature=signature))["status"] == "active"
+
+
+def test_only_the_alerts_of_the_current_freeze_are_shown(
+    client: TestClient, frozen: World, clock: Clock, app_session: Session
+) -> None:
+    add_alert(app_session, frozen, at=NOW - dt.timedelta(days=1), rule="older_incident")
+    add_alert(app_session, frozen, at=NOW, rule="velocity")
+    add_alert(app_session, frozen, at=NOW + dt.timedelta(seconds=1), rule="after_freeze")
+
+    view = ok(principal_reads(client, frozen, clock))
+    assert [a["rule"] for a in view["freeze_alerts"]] == ["velocity"]
+
+
+def test_operator_sees_the_freeze_alerts_too(
+    client: TestClient, frozen: World, app_session: Session
+) -> None:
+    add_alert(app_session, frozen, at=NOW, rule="velocity")
+    view = ok(client.get(f"/agents/{frozen.agent.id}", headers=OPERATOR))
+    assert [a["rule"] for a in view["freeze_alerts"]] == ["velocity"]
+
+
+def test_an_unfrozen_agent_shows_no_freeze_alerts(
+    client: TestClient, frozen: World, clock: Clock, app_session: Session
+) -> None:
+    add_alert(app_session, frozen, at=NOW, rule="velocity")
+    view = ok(unfreeze_request(client, frozen.agent.id, headers=OPERATOR))
+    assert view["freeze_alerts"] == []
+    assert ok(principal_reads(client, frozen, clock))["freeze_alerts"] == []
+
+
+# --- reading, signed by the principal: who may -------------------------------------------
+
+
+def test_the_agent_cannot_read_with_its_own_key(
+    client: TestClient, world: World, clock: Clock
+) -> None:
+    headers = sign_read_agent(world.agent.id, world.agent_keys.private_key, now=clock.now)
+    assert problem(client.get(f"/agents/{world.agent.id}", headers=headers), 403) == (
+        "BAD_SIGNATURE"
+    )
+
+
+def test_a_stranger_cannot_read(client: TestClient, world: World, clock: Clock) -> None:
+    stranger = generate_keypair()
+    headers = sign_read_agent(world.agent.id, stranger.private_key, now=clock.now)
+    assert problem(client.get(f"/agents/{world.agent.id}", headers=headers), 403) == (
+        "BAD_SIGNATURE"
+    )
+
+
+def test_a_signature_for_one_agent_does_not_read_another(
+    client: TestClient, world: World, clock: Clock, app_session: Session
+) -> None:
+    """Same principal, second agent: the signature names the agent, so it cannot move."""
+    other = Agent(
+        principal_id=world.agent.principal_id,
+        name="other",
+        public_key=generate_keypair().public_key,
+    )
+    app_session.add(other)
+    app_session.flush()
+    headers = sign_read_agent(world.agent.id, world.principal_keys.private_key, now=clock.now)
+    assert problem(client.get(f"/agents/{other.id}", headers=headers), 403) == "BAD_SIGNATURE"
+
+
+def test_changing_signed_at_breaks_the_signature(
+    client: TestClient, world: World, clock: Clock
+) -> None:
+    """An old signature cannot be refreshed by editing its time."""
+    old = clock.now - dt.timedelta(minutes=10)
+    headers = sign_read_agent(world.agent.id, world.principal_keys.private_key, now=old)
+    headers[HEADER_SIGNED_AT] = sign_read_agent(
+        world.agent.id, world.principal_keys.private_key, now=clock.now
+    )[HEADER_SIGNED_AT]
+    assert problem(client.get(f"/agents/{world.agent.id}", headers=headers), 403) == (
+        "BAD_SIGNATURE"
+    )
+
+
+@pytest.mark.parametrize("offset", [61, -61, 3600])
+def test_a_read_signed_outside_the_window_is_401(
+    client: TestClient, world: World, clock: Clock, offset: int
+) -> None:
+    at = clock.now - dt.timedelta(seconds=offset)
+    assert problem(principal_reads(client, world, clock, at=at), 401) == "STALE_TIMESTAMP"
+
+
+@pytest.mark.parametrize("offset", [60, -60, 0])
+def test_a_read_signed_inside_the_window_is_fine(
+    client: TestClient, world: World, clock: Clock, offset: int
+) -> None:
+    ok(principal_reads(client, world, clock, at=clock.now - dt.timedelta(seconds=offset)))
+
+
+@pytest.mark.parametrize(
+    "signed_at", ["2026-12-09T12:30:00.000000Z", "2026-12-09 12:30:00Z", "2026-02-30T12:00:00Z"]
+)
+def test_a_malformed_signed_at_is_401(
+    client: TestClient, world: World, clock: Clock, signed_at: str
+) -> None:
+    headers = sign_read_agent(world.agent.id, world.principal_keys.private_key, now=clock.now)
+    headers[HEADER_SIGNED_AT] = signed_at
+    assert problem(client.get(f"/agents/{world.agent.id}", headers=headers), 401) == "MALFORMED"
+
+
+@pytest.mark.parametrize("missing", [HEADER_SIGNED_AT, HEADER_PRINCIPAL_SIGNATURE])
+def test_half_a_signature_is_401(
+    client: TestClient, world: World, clock: Clock, missing: str
+) -> None:
+    headers = sign_read_agent(world.agent.id, world.principal_keys.private_key, now=clock.now)
+    del headers[missing]
+    assert client.get(f"/agents/{world.agent.id}", headers=headers).status_code == 401
+
+
+def test_an_oversized_signature_header_is_refused(
+    client: TestClient, world: World, clock: Clock
+) -> None:
+    headers = sign_read_agent(world.agent.id, world.principal_keys.private_key, now=clock.now)
+    headers[HEADER_PRINCIPAL_SIGNATURE] = "A" * 201
+    assert client.get(f"/agents/{world.agent.id}", headers=headers).status_code == 422
+
+
+def test_a_wrong_operator_token_is_refused_even_with_a_good_signature(
+    client: TestClient, world: World, clock: Clock
+) -> None:
+    headers = sign_read_agent(world.agent.id, world.principal_keys.private_key, now=clock.now)
+    headers["Authorization"] = "Bearer x"
+    assert client.get(f"/agents/{world.agent.id}", headers=headers).status_code == 403
+
+
+def test_reading_an_unknown_agent_with_a_signature_is_404(
+    client: TestClient, world: World, clock: Clock
+) -> None:
+    unknown = uuid.uuid4()
+    headers = sign_read_agent(unknown, world.principal_keys.private_key, now=clock.now)
+    assert problem(client.get(f"/agents/{unknown}", headers=headers), 404) == "NOT_FOUND"
+
+
+def test_unfreeze_still_binds_to_the_freeze_shown(
+    client: TestClient, frozen: World, clock: Clock
+) -> None:
+    """A read signature is not an unfreeze signature, and vice versa."""
+    read = sign_read_agent(frozen.agent.id, frozen.principal_keys.private_key, now=LATER)
+    response = unfreeze_request(client, frozen.agent.id, signature=read[HEADER_PRINCIPAL_SIGNATURE])
+    assert problem(response, 403) == "BAD_SIGNATURE"
+    unfreeze = sign_unfreeze(frozen.agent.id, NOW, frozen.principal_keys.private_key)
+    headers = {HEADER_SIGNED_AT: read[HEADER_SIGNED_AT], HEADER_PRINCIPAL_SIGNATURE: unfreeze}
+    assert problem(client.get(f"/agents/{frozen.agent.id}", headers=headers), 403) == (
+        "BAD_SIGNATURE"
     )
