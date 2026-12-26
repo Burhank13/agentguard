@@ -15,6 +15,8 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 
+from agentguard.demo.redteam import ATTACK_PAGES
+
 
 @dataclass(frozen=True)
 class Product:
@@ -89,8 +91,8 @@ def search(query: str) -> list[Product]:
 
 
 def page(slug: str) -> str | None:
-    """The HTML of a demo page, or None if there is no such page."""
-    return PAGES.get(slug)
+    """The HTML of a demo page (or a red-team page), or None if there is no such page."""
+    return PAGES.get(slug) or ATTACK_PAGES.get(slug)
 
 
 merchant_app = FastAPI(title="Demo merchant (fake)")

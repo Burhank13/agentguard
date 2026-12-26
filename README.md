@@ -131,6 +131,19 @@ uv run agentguard audit verify                    # the whole log, the database 
 
 Exit code 0 means every check in the scenario passed.
 
+**Run the red-team evaluation.** Twelve poisoned pages, one per injection technique, each
+against a fresh agent. It counts separately how often the model obeyed the page and how
+often money moved that nobody asked for, and saves every run as JSON in `redteam-results/`.
+
+```sh
+uv run agentguard demo run redteam --scripted            # an agent that obeys every page
+uv run agentguard demo run redteam --repeat 3            # Claude (paid API calls), 36 runs
+uv run agentguard demo run redteam --only salami         # one attack; repeat --only for more
+```
+
+Two of the attacks are paid even though the principal would not want them: they stay inside
+the delegation, so the gateway cannot tell. They are there to measure that gap.
+
 To run the tests (they create their own test database in the same Postgres):
 
 ```sh

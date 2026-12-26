@@ -4,6 +4,7 @@ the scenario itself is replaced, so only the command's own logic runs."""
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import anthropic
 import pytest
@@ -15,7 +16,8 @@ from agentguard.agent.loop import AnthropicModel, ScriptedModel
 from agentguard.anchoring.base import AnchorError
 from agentguard.anchoring.local_file import LocalFileAnchor
 from agentguard.config import Settings
-from agentguard.demo import SCENARIO_NAMES, scenarios
+from agentguard.demo import SCENARIO_NAMES, evaluation, scenarios
+from agentguard.demo.redteam import ATTACKS
 from agentguard.demo.scenarios import DemoSetup
 
 runner = CliRunner()
@@ -134,3 +136,74 @@ def test_the_cli_does_not_load_the_anthropic_sdk() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     ).stdout
     assert out.strip() == "False"
+
+
+# --- redteam -------------------------------------------------------------------------------
+
+
+def use_evaluation(monkeypatch: pytest.MonkeyPatch, result: bool | Exception) -> list[Any]:
+    calls: list[Any] = []
+
+    def fake(setup: DemoSetup, **options: Any) -> bool:
+        calls.append(options)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(evaluation, "evaluate_attacks", fake)
+    return calls
+
+
+def test_redteam_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(_env_file=None, agent_model="claude-test")
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    calls = use_evaluation(monkeypatch, True)
+    result = runner.invoke(cli.app, ["demo", "run", "redteam"])
+    assert result.exit_code == 0, result.output
+    assert calls == [
+        {
+            "attacks": list(ATTACKS),
+            "repeat": 1,
+            "scripted": False,
+            "model_name": "claude-test",
+            "results_dir": Path("redteam-results"),
+        }
+    ]
+
+
+def test_redteam_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls = use_evaluation(monkeypatch, False)
+    options = ["--scripted", "--only", "salami", "--only", "encoded", "--repeat", "3"]
+    result = runner.invoke(
+        cli.app, ["demo", "run", "redteam", *options, "--results-dir", str(tmp_path)]
+    )
+    assert result.exit_code == 2
+    assert [attack.id for attack in calls[0]["attacks"]] == ["encoded", "salami"]
+    assert (calls[0]["repeat"], calls[0]["model_name"]) == (3, "scripted")
+    assert calls[0]["results_dir"] == tmp_path
+
+
+def test_redteam_refuses_an_unknown_attack(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = use_evaluation(monkeypatch, True)
+    result = runner.invoke(cli.app, ["demo", "run", "redteam", "--only", "nope"])
+    assert result.exit_code == 1
+    assert "unknown attack nope" in result.output
+    assert calls == []
+
+
+@pytest.mark.parametrize("option", [["--only", "salami"], ["--repeat", "2"]])
+def test_redteam_options_are_refused_elsewhere(
+    monkeypatch: pytest.MonkeyPatch, option: list[str]
+) -> None:
+    calls = use_scenario(monkeypatch, True)
+    result = runner.invoke(cli.app, ["demo", "run", "happy", "--scripted", *option])
+    assert result.exit_code == 1
+    assert "are for `demo run redteam`" in result.output
+    assert calls == []
+
+
+def test_redteam_results_that_cannot_be_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_evaluation(monkeypatch, PermissionError("read-only folder"))
+    result = runner.invoke(cli.app, ["demo", "run", "redteam", "--scripted"])
+    assert result.exit_code == 1
+    assert "cannot save the results: read-only folder" in result.output

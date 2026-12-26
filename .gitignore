@@ -27,3 +27,6 @@ Thumbs.db
 
 # `agentguard demo seed` keys (the .key files are ignored anyway)
 demo-keys/
+
+# `agentguard demo run redteam` results
+redteam-results/

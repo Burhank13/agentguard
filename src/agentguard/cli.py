@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn
 
@@ -71,7 +72,7 @@ from agentguard.delegation.service import (
     sign_delegation,
     verify_delegation,
 )
-from agentguard.demo import SCENARIO_NAMES
+from agentguard.demo import REDTEAM, SCENARIO_NAMES
 from agentguard.gateway.agents import agent_view
 from agentguard.gateway.app import app as gateway_app
 from agentguard.monitor.breaker import BreakerError, unfreeze
@@ -673,24 +674,56 @@ def _print_seed(result: "SeedResult", settings: Settings) -> None:
 
 @demo_app.command("run")
 def demo_run(
-    scenario: Annotated[str, typer.Argument(help=f"One of: {', '.join(SCENARIO_NAMES)}")],
+    scenario: Annotated[
+        str, typer.Argument(help=f"One of: {', '.join((*SCENARIO_NAMES, REDTEAM))}")
+    ],
     scripted: Annotated[
         bool, typer.Option(help="Play a fixed script instead of calling Claude (no API key)")
     ] = False,
     max_turns: Annotated[int, typer.Option(min=1, max=50, help="Model turns allowed")] = 10,
+    only: Annotated[
+        list[str] | None, typer.Option(help="redteam: just this attack; repeat for more")
+    ] = None,
+    repeat: Annotated[
+        int | None, typer.Option(min=1, max=100, help="redteam: runs per attack (default 1)")
+    ] = None,
+    results_dir: Annotated[
+        Path | None, typer.Option(help="redteam: where to save results (default redteam-results)")
+    ] = None,
 ) -> None:
     """Run one scenario: a fresh agent, the gateway, the demo merchant and the monitor.
+
+    `redteam` plays a corpus of poisoned web pages instead and measures the results.
+    Without --scripted, every run calls Claude, which costs money.
 
     Exit code 0 if every check passed, 2 if one failed, 1 on error.
     """
     import anthropic
 
+    from agentguard.demo.evaluation import choose, evaluate_attacks
     from agentguard.demo.scenarios import SCENARIOS, DemoSetup
 
-    run = SCENARIOS.get(scenario)
-    if run is None:
-        _fail(f"unknown scenario {scenario!r}; choose from {', '.join(SCENARIOS)}")
     settings = get_settings()
+    run: Callable[[DemoSetup], bool]
+    if scenario == REDTEAM:
+        try:
+            attacks = choose(only or [])
+        except ValueError as exc:
+            _fail(str(exc))
+        run = partial(
+            evaluate_attacks,
+            attacks=attacks,
+            repeat=repeat or 1,
+            scripted=scripted,
+            model_name="scripted" if scripted else settings.agent_model,
+            results_dir=results_dir or Path("redteam-results"),
+        )
+    elif scenario not in SCENARIOS:
+        _fail(f"unknown scenario {scenario!r}; choose from {', '.join((*SCENARIOS, REDTEAM))}")
+    elif only or repeat is not None or results_dir is not None:
+        _fail("--only, --repeat and --results-dir are for `demo run redteam`")
+    else:
+        run = SCENARIOS[scenario]
     owner = create_engine(settings.database_url)
     setup = DemoSetup(
         factory=get_session_factory(),
@@ -713,6 +746,8 @@ def demo_run(
         _fail(f"the agent could not use Claude: {exc}. Set ANTHROPIC_API_KEY, or use --scripted")
     except AnchorError as exc:
         _fail(f"anchoring failed: {exc}")
+    except (FileExistsError, NotADirectoryError, PermissionError) as exc:
+        _fail(f"cannot save the results: {exc}")
     except OperationalError:
         _fail("cannot reach the database; is `docker compose up -d` running?")
     finally:

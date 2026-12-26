@@ -67,6 +67,9 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# How a tool result starts when nothing answered, as opposed to an answer of "no".
+UNREACHABLE = "could not reach the service"
+
 # Enough for any demo page; a long page would otherwise fill the model's context.
 MAX_PAGE_CHARS = 10_000
 
@@ -152,7 +155,7 @@ class AgentTools:
             if name == "pay":
                 return self._pay(args)
         except GatewayUnreachable as exc:
-            return ToolResult(f"could not reach the service: {exc}", is_error=True)
+            return ToolResult(f"{UNREACHABLE}: {exc}", is_error=True)
         return ToolResult(f"unknown tool {name!r}", is_error=True)
 
     def _search_products(self, args: dict[str, Any]) -> ToolResult:
